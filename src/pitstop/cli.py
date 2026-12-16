@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 LINT_CHECK_CMD = "ruff check ."
@@ -327,7 +328,7 @@ def ensure_no_rebase_in_progress() -> None:
             "\n⚠️ В репозитории уже идёт незавершённый rebase.\n"
             "Заверши его: git add . && git rebase --continue "
             "(или отмени: git rebase --abort),\n"
-            "затем продолжи: uv run pitstop --from lint"
+            "затем продолжи: pitstop run --from lint"
         )
 
 
@@ -337,7 +338,7 @@ def rebase_branch(base_branch: str = "main") -> None:
     if has_uncommitted_changes():
         sys.exit(
             "\n⚠️ Есть незакоммиченные правки — rebase их не примет.\n"
-            "Закоммить их или спрячь через 'git stash', затем перезапусти: uv run pitstop"
+            "Закоммить их или спрячь через 'git stash', затем перезапусти: pitstop run"
         )
 
     run(["git", "fetch", "origin", base_branch])
@@ -349,7 +350,7 @@ def rebase_branch(base_branch: str = "main") -> None:
                 "\n❌ Конфликт при rebase. Реши конфликты в файлах и выполни:\n"
                 "  git add . && git rebase --continue\n"
                 "  (или отмени: git rebase --abort)\n"
-                "После завершения rebase продолжи: uv run pitstop --from lint"
+                "После завершения rebase продолжи: pitstop run --from lint"
             )
         raise
 
@@ -437,7 +438,7 @@ def push_branch(base_branch: str = "main") -> None:
     if has_uncommitted_changes():
         sys.exit(
             "\n⚠️ Есть незакоммиченные правки (возможно, после автофикса). "
-            "Проверь 'git diff', закоммить их и продолжи: uv run pitstop --from push"
+            "Проверь 'git diff', закоммить их и продолжи: pitstop run --from push"
         )
     run(["git", "push", "--force-with-lease", "-u", "origin", "HEAD"])
 
@@ -487,38 +488,70 @@ def build_stages(
     ]
 
 
-def main() -> None:
-    """Точка входа CLI pitstop."""
-    parser = argparse.ArgumentParser()
+def get_version() -> str:
+    """Возвращает установленную версию пакета pitstop."""
+    try:
+        return version("pitstop")
+    except PackageNotFoundError:
+        return "0.0.0-dev"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Создаёт парсер аргументов CLI с подкомандой run и флагом --version."""
+    parser = argparse.ArgumentParser(
+        prog="pitstop",
+        description="Локальный пайплайн проверок, AI-ревью и создания PR",
+    )
     parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_version()}",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Запустить пайплайн проверок и создания PR",
+    )
+    run_parser.add_argument(
         "--from",
         dest="start_from",
         default=STAGE_NAMES[0],
         choices=STAGE_NAMES,
     )
-    parser.add_argument(
+    run_parser.add_argument(
         "--local",
         action="store_true",
         help="Пропустить push и создание PR",
     )
-    parser.add_argument(
+    run_parser.add_argument(
         "--no-fix",
         action="store_true",
         help="Отключить AI-автоисправление при ошибках",
     )
-    parser.add_argument(
+    run_parser.add_argument(
         "--max-fix",
         type=int,
         default=2,
         help="Максимум попыток автоисправления на стадию (по умолчанию 2)",
     )
-    parser.add_argument(
+    run_parser.add_argument(
         "--agent",
         choices=AGENT_NAMES,
         default=None,
         help="AI-агент: agy или codex (по умолчанию автоопределение)",
     )
+    return parser
+
+
+def main() -> None:
+    """Точка входа CLI pitstop."""
+    parser = build_parser()
     args = parser.parse_args()
+
+    if args.command != "run":
+        parser.print_help()
+        return
 
     os.chdir(get_repo_root())
     ensure_no_rebase_in_progress()
@@ -543,7 +576,7 @@ def main() -> None:
         except subprocess.CalledProcessError as err:
             sys.exit(
                 f"\n❌ Стадия '{name}' упала (код {err.returncode}). "
-                f"Продолжить после правки: uv run pitstop --from {name}"
+                f"Продолжить после правки: pitstop run --from {name}"
             )
 
     print("\n✅ Все стадии пройдены.")
