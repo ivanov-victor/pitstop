@@ -270,9 +270,113 @@ def test_get_base_branch_detects_origin_head_and_falls_back(monkeypatch):
 
 def test_rebase_stage_fetches_only_base_branch(monkeypatch):
     run_calls = []
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
     monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
 
     stages = dict(cli.build_stages(2, "master"))
     stages["rebase"]()
 
-    assert run_calls == ["git fetch origin master && git rebase origin/master"]
+    assert run_calls == ["git fetch origin master", "git rebase origin/master"]
+
+
+def test_rebase_branch_blocks_when_rebase_in_progress(monkeypatch):
+    run_calls = []
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: True)
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.rebase_branch("main")
+
+    msg = str(exc_info.value)
+    assert "git rebase --continue" in msg
+    assert "--from lint" in msg
+    assert run_calls == []
+
+
+def test_rebase_branch_blocks_when_dirty(monkeypatch):
+    run_calls = []
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: True)
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.rebase_branch("main")
+
+    assert "git stash" in str(exc_info.value)
+    assert run_calls == []
+
+
+def test_rebase_branch_shows_conflict_recovery_instructions(monkeypatch):
+    states = iter([False, True])
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: next(states))
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+
+    def fake_run(cmd):
+        if cmd.startswith("git rebase"):
+            raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(cli, "run", fake_run)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.rebase_branch("main")
+
+    msg = str(exc_info.value)
+    assert "git rebase --continue" in msg
+    assert "git rebase --abort" in msg
+    assert "--from lint" in msg
+
+
+def test_create_pr_skips_when_gh_missing(monkeypatch, capsys):
+    run_calls = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+
+    cli.create_pr()
+
+    assert run_calls == []
+    assert "gh" in capsys.readouterr().out
+
+
+def test_create_pr_skips_when_open_pr_exists(monkeypatch, capsys):
+    run_calls = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout='{"url": "https://github.com/u/r/pull/1", "state": "OPEN"}',
+        ),
+    )
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+
+    cli.create_pr()
+
+    assert run_calls == []
+    assert "https://github.com/u/r/pull/1" in capsys.readouterr().out
+
+
+def test_create_pr_creates_when_missing_or_closed(monkeypatch):
+    run_calls = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    cli.create_pr()
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout='{"url": "https://github.com/u/r/pull/1", "state": "CLOSED"}',
+        ),
+    )
+    cli.create_pr()
+
+    assert run_calls == ["gh pr create --fill", "gh pr create --fill"]

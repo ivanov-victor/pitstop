@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
 LINT_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
@@ -250,6 +251,50 @@ def has_uncommitted_changes() -> bool:
     return bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
 
 
+def is_rebase_in_progress() -> bool:
+    """Проверяет, находится ли репозиторий в состоянии незавершённого rebase."""
+    for marker in ("rebase-merge", "rebase-apply"):
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-path", marker],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        path_str = res.stdout.strip()
+        if res.returncode == 0 and path_str and Path(path_str).exists():
+            return True
+    return False
+
+
+def rebase_branch(base_branch: str = "main") -> None:
+    """Обновляет origin/<base_branch> и перебазирует текущую ветку с проверками."""
+    if is_rebase_in_progress():
+        sys.exit(
+            "\n⚠️ В репозитории уже идёт незавершённый rebase.\n"
+            "Заверши его: git add . && git rebase --continue "
+            "(или отмени: git rebase --abort),\n"
+            "затем продолжи: uv run pitstop --from lint"
+        )
+    if has_uncommitted_changes():
+        sys.exit(
+            "\n⚠️ Есть незакоммиченные правки — rebase их не примет.\n"
+            "Закоммить их или спрячь через 'git stash', затем перезапусти: uv run pitstop"
+        )
+
+    run(f"git fetch origin {base_branch}")
+    try:
+        run(f"git rebase origin/{base_branch}")
+    except subprocess.CalledProcessError:
+        if is_rebase_in_progress():
+            sys.exit(
+                "\n❌ Конфликт при rebase. Реши конфликты в файлах и выполни:\n"
+                "  git add . && git rebase --continue\n"
+                "  (или отмени: git rebase --abort)\n"
+                "После завершения rebase продолжи: uv run pitstop --from lint"
+            )
+        raise
+
+
 def get_diff(base_branch: str = "main") -> str:
     """Возвращает diff относительно точки ответвления от origin/<base_branch>, исключая lock-файлы."""
     base = subprocess.check_output(
@@ -323,6 +368,35 @@ def push_branch(base_branch: str = "main") -> None:
     run("git push --force-with-lease -u origin HEAD")
 
 
+def create_pr() -> None:
+    """Создаёт PR через gh, либо пропускает стадию, если gh нет или PR уже открыт."""
+    if not shutil.which("gh"):
+        print(
+            "\n⏭ Пропуск стадии pr: утилита 'gh' не найдена "
+            "(открой PR по ссылке из вывода git push выше или установи gh)."
+        )
+        return
+
+    view = subprocess.run(
+        ["gh", "pr", "view", "--json", "url,state"],
+        text=True,
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if view.returncode == 0:
+        try:
+            pr_info = json.loads(view.stdout)
+        except json.JSONDecodeError:
+            pr_info = None
+        if isinstance(pr_info, dict) and pr_info.get("state") == "OPEN":
+            url = pr_info.get("url")
+            print(f"\nℹ️ PR уже открыт: {url}" if url else "\nℹ️ PR уже открыт.")
+            return
+
+    run("gh pr create --fill")
+
+
 def build_stages(
     max_fix_attempts: int,
     base_branch: str = "main",
@@ -330,12 +404,12 @@ def build_stages(
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     return [
-        ("rebase", lambda: run(f"git fetch origin {base_branch} && git rebase origin/{base_branch}")),
+        ("rebase", lambda: rebase_branch(base_branch)),
         ("lint", lambda: run_with_fix(LINT_CMD, max_fix_attempts, agent)),
         ("test", lambda: run_with_fix(TEST_CMD, max_fix_attempts, agent)),
         ("review", lambda: ai_review(max_fix_attempts, base_branch, agent)),
         ("push", lambda: push_branch(base_branch)),
-        ("pr", lambda: run("gh pr create --fill")),
+        ("pr", create_pr),
     ]
 
 
