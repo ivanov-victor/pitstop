@@ -549,9 +549,11 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
+    if args.command is None:
+        parser.print_help(sys.stderr)
+        sys.exit(2)
     if args.command != "run":
-        parser.print_help()
-        return
+        sys.exit(f"Неизвестная команда: {args.command}")
 
     os.chdir(get_repo_root())
     ensure_no_rebase_in_progress()

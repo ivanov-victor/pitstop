@@ -543,11 +543,13 @@ def test_main_without_subcommand_prints_help_and_does_not_run(monkeypatch, capsy
         lambda: pytest.fail("get_repo_root should not run without 'run' subcommand"),
     )
 
-    cli.main()
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
 
-    out = capsys.readouterr().out
-    assert "usage: pitstop" in out
-    assert "run" in out
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage: pitstop" in err
+    assert "run" in err
 
 
 def test_cli_version_flag(monkeypatch, capsys):
