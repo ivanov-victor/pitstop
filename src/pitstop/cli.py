@@ -1,18 +1,22 @@
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
-LINT_CMD = "ruff check --fix ."
+LINT_CHECK_CMD = "ruff check ."
+LINT_FIX_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
 STAGE_NAMES = ("rebase", "lint", "test", "review", "push", "pr")
 PROTECTED_BRANCHES = ("main", "master")
 AGENT_NAMES = ("agy", "codex")
 MAX_CONTEXT_CHARS = 100_000
+AGENT_TIMEOUT_SECONDS = 330
+AGY_PRINT_TIMEOUT = "5m"
 DIFF_EXCLUDES = (
     ":(exclude)*.lock",
     ":(exclude)package-lock.json",
@@ -21,8 +25,17 @@ DIFF_EXCLUDES = (
 )
 
 
-def run(cmd: str) -> None:
-    """Выполняет shell-команду и останавливается при ошибке."""
+def get_lint_cmd(max_fix_attempts: int) -> str:
+    """Возвращает команду линтера с автофиксом или только проверку при --no-fix."""
+    return LINT_FIX_CMD if max_fix_attempts > 0 else LINT_CHECK_CMD
+
+
+def run(cmd: list[str] | str) -> None:
+    """Выполняет внешнюю команду (без shell для списка аргументов) и останавливается при ошибке."""
+    if isinstance(cmd, list):
+        print(f"\n▶ {shlex.join(cmd)}")
+        subprocess.run(cmd, check=True)
+        return
     print(f"\n▶ {cmd}")
     subprocess.run(cmd, shell=True, check=True)
 
@@ -117,9 +130,11 @@ def _run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) -
         "stream-json",
         "--output-format",
         "stream-json",
+        "--mode",
+        "accept-edits" if allow_edits else "plan",
+        "--print-timeout",
+        AGY_PRINT_TIMEOUT,
     ]
-    if allow_edits:
-        cmd.extend(["--mode", "accept-edits"])
 
     payload = (
         json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False)
@@ -131,6 +146,7 @@ def _run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) -
         text=True,
         errors="replace",
         capture_output=True,
+        timeout=AGENT_TIMEOUT_SECONDS,
         check=False,
     )
     text = parse_agy_stream(res.stdout)
@@ -163,6 +179,7 @@ def _run_codex(prompt: str, *, allow_edits: bool = False, capture: bool = False)
             text=True,
             errors="replace",
             capture_output=True,
+            timeout=AGENT_TIMEOUT_SECONDS,
             check=False,
         )
         if res.returncode != 0:
@@ -173,7 +190,14 @@ def _run_codex(prompt: str, *, allow_edits: bool = False, capture: bool = False)
             raise subprocess.CalledProcessError(res.returncode, cmd)
         return res.stdout
 
-    subprocess.run(cmd, input=prompt, text=True, errors="replace", check=True)
+    subprocess.run(
+        cmd,
+        input=prompt,
+        text=True,
+        errors="replace",
+        timeout=AGENT_TIMEOUT_SECONDS,
+        check=True,
+    )
     return ""
 
 
@@ -185,10 +209,15 @@ def run_agent(
     capture: bool = False,
 ) -> str:
     """Запускает выбранный AI-агент, передавая промпт через stdin."""
-    if agent == "agy":
-        return _run_agy(prompt, allow_edits=allow_edits, capture=capture)
-    if agent == "codex":
-        return _run_codex(prompt, allow_edits=allow_edits, capture=capture)
+    try:
+        if agent == "agy":
+            return _run_agy(prompt, allow_edits=allow_edits, capture=capture)
+        if agent == "codex":
+            return _run_codex(prompt, allow_edits=allow_edits, capture=capture)
+    except subprocess.TimeoutExpired:
+        sys.exit(
+            f"\n❌ Агент '{agent}' не ответил за {AGENT_TIMEOUT_SECONDS} сек (таймаут)."
+        )
     raise ValueError(f"Unsupported agent: {agent}")
 
 
@@ -274,8 +303,25 @@ def is_rebase_in_progress() -> bool:
     return False
 
 
-def rebase_branch(base_branch: str = "main") -> None:
-    """Обновляет origin/<base_branch> и перебазирует текущую ветку с проверками."""
+def get_repo_root() -> Path:
+    """Возвращает корень git-репозитория или завершает работу, если мы вне git-репо."""
+    res = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        text=True,
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        sys.exit(
+            "\n❌ Текущая папка не является git-репозиторием. "
+            "Запусти pitstop внутри проекта с git."
+        )
+    return Path(res.stdout.strip())
+
+
+def ensure_no_rebase_in_progress() -> None:
+    """Останавливает скрипт, если в репозитории уже висит незавершённый rebase."""
     if is_rebase_in_progress():
         sys.exit(
             "\n⚠️ В репозитории уже идёт незавершённый rebase.\n"
@@ -283,15 +329,20 @@ def rebase_branch(base_branch: str = "main") -> None:
             "(или отмени: git rebase --abort),\n"
             "затем продолжи: uv run pitstop --from lint"
         )
+
+
+def rebase_branch(base_branch: str = "main") -> None:
+    """Обновляет origin/<base_branch> и перебазирует текущую ветку с проверками."""
+    ensure_no_rebase_in_progress()
     if has_uncommitted_changes():
         sys.exit(
             "\n⚠️ Есть незакоммиченные правки — rebase их не примет.\n"
             "Закоммить их или спрячь через 'git stash', затем перезапусти: uv run pitstop"
         )
 
-    run(f"git fetch origin {base_branch}")
+    run(["git", "fetch", "origin", base_branch])
     try:
-        run(f"git rebase origin/{base_branch}")
+        run(["git", "rebase", f"origin/{base_branch}"])
     except subprocess.CalledProcessError:
         if is_rebase_in_progress():
             sys.exit(
@@ -340,8 +391,12 @@ def ai_review(
             agent=agent,
             capture=True,
         )
-        if review:
-            print(review)
+        if not review.strip():
+            sys.exit(
+                f"\n❌ Агент '{agent}' вернул пустой ответ "
+                "(возможно, изменился формат вывода или произошёл сбой)."
+            )
+        print(review)
 
         prompt_text = (
             f"\nДальше? [y — продолжить / f — исправить через {agent} / N — стоп]: "
@@ -369,7 +424,7 @@ def ai_review(
                 f"{review}"
             )
             run_agent(fix_prompt, agent=agent, allow_edits=True)
-            run_with_fix(LINT_CMD, max_fix_attempts, agent)
+            run_with_fix(get_lint_cmd(max_fix_attempts), max_fix_attempts, agent)
             run_with_fix(TEST_CMD, max_fix_attempts, agent)
             continue
 
@@ -384,7 +439,7 @@ def push_branch(base_branch: str = "main") -> None:
             "\n⚠️ Есть незакоммиченные правки (возможно, после автофикса). "
             "Проверь 'git diff', закоммить их и продолжи: uv run pitstop --from push"
         )
-    run("git push --force-with-lease -u origin HEAD")
+    run(["git", "push", "--force-with-lease", "-u", "origin", "HEAD"])
 
 
 def create_pr() -> None:
@@ -413,7 +468,7 @@ def create_pr() -> None:
             print(f"\nℹ️ PR уже открыт: {url}" if url else "\nℹ️ PR уже открыт.")
             return
 
-    run("gh pr create --fill")
+    run(["gh", "pr", "create", "--fill"])
 
 
 def build_stages(
@@ -424,7 +479,7 @@ def build_stages(
     """Собирает список стадий пайплайна в порядке выполнения."""
     return [
         ("rebase", lambda: rebase_branch(base_branch)),
-        ("lint", lambda: run_with_fix(LINT_CMD, max_fix_attempts, agent)),
+        ("lint", lambda: run_with_fix(get_lint_cmd(max_fix_attempts), max_fix_attempts, agent)),
         ("test", lambda: run_with_fix(TEST_CMD, max_fix_attempts, agent)),
         ("review", lambda: ai_review(max_fix_attempts, base_branch, agent)),
         ("push", lambda: push_branch(base_branch)),
@@ -465,6 +520,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    os.chdir(get_repo_root())
+    ensure_no_rebase_in_progress()
     base_branch = get_base_branch()
     ensure_feature_branch(base_branch)
 

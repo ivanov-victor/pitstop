@@ -1,5 +1,7 @@
 import json
 import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -90,7 +92,7 @@ def test_ai_review_fix_then_continue(monkeypatch):
     assert agy_calls[0][2] is False and agy_calls[0][3] is True
     assert agy_calls[1][2] is True and "Bug found in x.py" in agy_calls[1][0]
     assert agy_calls[2][2] is False and agy_calls[2][3] is True
-    assert fix_cmds == [cli.LINT_CMD, cli.TEST_CMD]
+    assert fix_cmds == [cli.LINT_FIX_CMD, cli.TEST_CMD]
 
 
 def test_push_branch_blocks_when_dirty(monkeypatch):
@@ -150,7 +152,12 @@ def test_run_agent_agy_uses_stream_json_stdin(monkeypatch):
         "stream-json",
         "--output-format",
         "stream-json",
+        "--mode",
+        "plan",
+        "--print-timeout",
+        cli.AGY_PRINT_TIMEOUT,
     ]
+    assert kw0["timeout"] == cli.AGENT_TIMEOUT_SECONDS
     assert "review diff" not in " ".join(cmd0)
     assert json.loads(kw0["input"]) == {
         "event": "user",
@@ -168,7 +175,10 @@ def test_run_agent_agy_uses_stream_json_stdin(monkeypatch):
         "stream-json",
         "--mode",
         "accept-edits",
+        "--print-timeout",
+        cli.AGY_PRINT_TIMEOUT,
     ]
+    assert recorded[1][1]["timeout"] == cli.AGENT_TIMEOUT_SECONDS
 
 
 def test_run_agent_codex_uses_plain_stdin(monkeypatch):
@@ -184,11 +194,13 @@ def test_run_agent_codex_uses_plain_stdin(monkeypatch):
     assert out == "codex review"
     assert recorded[0][0] == ["codex", "exec", "-s", "read-only", "-"]
     assert recorded[0][1]["input"] == "review diff"
+    assert recorded[0][1]["timeout"] == cli.AGENT_TIMEOUT_SECONDS
 
     out_edit = cli.run_agent("fix bug", agent="codex", allow_edits=True, capture=False)
     assert out_edit == ""
     assert recorded[1][0] == ["codex", "exec", "--full-auto", "-"]
     assert recorded[1][1]["input"] == "fix bug"
+    assert recorded[1][1]["timeout"] == cli.AGENT_TIMEOUT_SECONDS
 
 
 def test_truncate_text_head_and_tail():
@@ -283,7 +295,10 @@ def test_rebase_stage_fetches_only_base_branch(monkeypatch):
     stages = dict(cli.build_stages(2, "master"))
     stages["rebase"]()
 
-    assert run_calls == ["git fetch origin master", "git rebase origin/master"]
+    assert run_calls == [
+        ["git", "fetch", "origin", "master"],
+        ["git", "rebase", "origin/master"],
+    ]
 
 
 def test_rebase_branch_blocks_when_rebase_in_progress(monkeypatch):
@@ -319,7 +334,7 @@ def test_rebase_branch_shows_conflict_recovery_instructions(monkeypatch):
     monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
 
     def fake_run(cmd):
-        if cmd.startswith("git rebase"):
+        if isinstance(cmd, list) and cmd[:2] == ["git", "rebase"]:
             raise subprocess.CalledProcessError(1, cmd)
 
     monkeypatch.setattr(cli, "run", fake_run)
@@ -385,7 +400,10 @@ def test_create_pr_creates_when_missing_or_closed(monkeypatch):
     )
     cli.create_pr()
 
-    assert run_calls == ["gh pr create --fill", "gh pr create --fill"]
+    assert run_calls == [
+        ["gh", "pr", "create", "--fill"],
+        ["gh", "pr", "create", "--fill"],
+    ]
 
 
 def test_ai_review_no_fix_hides_and_rejects_f(monkeypatch):
@@ -433,3 +451,85 @@ def test_ai_review_handles_keyboard_interrupt_cleanly(monkeypatch):
         cli.ai_review()
 
     assert "Остановлено пользователем" in str(exc_info.value)
+
+
+def test_main_checks_rebase_before_detached_head(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["pitstop", "--local"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: True)
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "")
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    msg = str(exc_info.value)
+    assert "git rebase --continue" in msg
+    assert "git switch -c" not in msg
+
+
+def test_get_repo_root_exits_outside_git_repo(monkeypatch):
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=128, stdout=""),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.get_repo_root()
+
+    assert "git-репозиторием" in str(exc_info.value)
+
+
+def test_ai_review_exits_on_empty_agent_response(monkeypatch):
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x")
+    monkeypatch.setattr(cli, "run_agent", lambda prompt, **kwargs: "   ")
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda _: pytest.fail("input() should not be called on empty review"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.ai_review()
+
+    assert "пустой ответ" in str(exc_info.value)
+
+
+def test_run_agent_handles_timeout_cleanly(monkeypatch):
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["agy"], 330)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_agent("review", agent="agy")
+
+    assert "таймаут" in str(exc_info.value)
+
+
+def test_build_stages_lint_respects_no_fix(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts=2, agent="agy": recorded.append((cmd, max_attempts)),
+    )
+
+    dict(cli.build_stages(0))["lint"]()
+    dict(cli.build_stages(2))["lint"]()
+
+    assert recorded == [(cli.LINT_CHECK_CMD, 0), (cli.LINT_FIX_CMD, 2)]
+
+
+def test_run_uses_argv_without_shell(monkeypatch):
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append((cmd, kwargs))
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    cli.run(["git", "status"])
+
+    assert recorded == [(["git", "status"], {"check": True})]
+    assert "shell" not in recorded[0][1]
