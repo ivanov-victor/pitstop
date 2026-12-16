@@ -6,6 +6,7 @@ from collections.abc import Callable
 LINT_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
 STAGE_NAMES = ("rebase", "lint", "test", "review", "push", "pr")
+PROTECTED_BRANCHES = ("main", "master")
 
 
 def run(cmd: str) -> None:
@@ -72,27 +73,65 @@ def run_with_fix(cmd: str, max_attempts: int = 2) -> None:
         )
 
 
+def get_base_branch() -> str:
+    """Определяет базовую ветку origin (main/master) через origin/HEAD."""
+    res = subprocess.run(
+        ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        ref = res.stdout.strip()
+        if ref.startswith("origin/"):
+            return ref.removeprefix("origin/")
+    return "main"
+
+
+def get_current_branch() -> str:
+    """Возвращает имя текущей git-ветки или пустую строку при detached HEAD."""
+    return subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+
+
+def ensure_feature_branch(base_branch: str) -> str:
+    """Запрещает запуск pitstop на базовой/защищённой ветке или detached HEAD."""
+    branch = get_current_branch()
+    if not branch:
+        sys.exit(
+            "\n❌ Репозиторий в состоянии detached HEAD. "
+            "Создай ветку: git switch -c <имя-ветки>"
+        )
+    if branch == base_branch or branch in PROTECTED_BRANCHES:
+        sys.exit(
+            f"\n❌ Нельзя запускать pitstop на ветке '{branch}'. "
+            "Создай фича-ветку: git switch -c <имя-ветки>"
+        )
+    return branch
+
+
 def has_uncommitted_changes() -> bool:
     """Проверяет, есть ли незакоммиченные изменения в рабочем дереве."""
     return bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
 
 
-def get_diff() -> str:
-    """Возвращает diff относительно точки ответвления от origin/main (включая рабочие правки)."""
-    base = subprocess.check_output(["git", "merge-base", "origin/main", "HEAD"], text=True).strip()
+def get_diff(base_branch: str = "main") -> str:
+    """Возвращает diff относительно точки ответвления от origin/<base_branch> (включая рабочие правки)."""
+    base = subprocess.check_output(
+        ["git", "merge-base", f"origin/{base_branch}", "HEAD"], text=True
+    ).strip()
     return subprocess.check_output(["git", "diff", base], text=True)
 
 
-def ai_review(max_fix_attempts: int = 2) -> None:
+def ai_review(max_fix_attempts: int = 2, base_branch: str = "main") -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
     review_prompt = (
         "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
     )
 
     while True:
-        diff = get_diff()
+        diff = get_diff(base_branch)
         if not diff.strip():
-            print("Нет изменений относительно origin/main.")
+            print(f"Нет изменений относительно origin/{base_branch}.")
             return
 
         print("\n🤖 Запускаю AI-ревью через agy...")
@@ -122,8 +161,9 @@ def ai_review(max_fix_attempts: int = 2) -> None:
         sys.exit("Остановлено пользователем на стадии review.")
 
 
-def push_branch() -> None:
-    """Отправляет ветку в origin, требуя чистое рабочее дерево."""
+def push_branch(base_branch: str = "main") -> None:
+    """Отправляет ветку в origin, требуя фича-ветку и чистое рабочее дерево."""
+    ensure_feature_branch(base_branch)
     if has_uncommitted_changes():
         sys.exit(
             "\n⚠️ Есть незакоммиченные правки (возможно, после автофикса). "
@@ -132,14 +172,16 @@ def push_branch() -> None:
     run("git push --force-with-lease -u origin HEAD")
 
 
-def build_stages(max_fix_attempts: int) -> list[tuple[str, Callable[[], None]]]:
+def build_stages(
+    max_fix_attempts: int, base_branch: str = "main"
+) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     return [
-        ("rebase", lambda: run("git fetch origin && git rebase origin/main")),
+        ("rebase", lambda: run(f"git fetch origin {base_branch} && git rebase origin/{base_branch}")),
         ("lint", lambda: run_with_fix(LINT_CMD, max_fix_attempts)),
         ("test", lambda: run_with_fix(TEST_CMD, max_fix_attempts)),
-        ("review", lambda: ai_review(max_fix_attempts)),
-        ("push", push_branch),
+        ("review", lambda: ai_review(max_fix_attempts, base_branch)),
+        ("push", lambda: push_branch(base_branch)),
         ("pr", lambda: run("gh pr create --fill")),
     ]
 
@@ -171,10 +213,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    base_branch = get_base_branch()
+    ensure_feature_branch(base_branch)
+
     max_fix = 0 if args.no_fix else max(0, args.max_fix)
 
     started = False
-    for name, fn in build_stages(max_fix):
+    for name, fn in build_stages(max_fix, base_branch):
         if name == args.start_from:
             started = True
         if not started:

@@ -69,7 +69,7 @@ def test_ai_review_fix_then_continue(monkeypatch):
     fix_cmds = []
     answers = iter(["f", "y"])
 
-    monkeypatch.setattr(cli, "get_diff", lambda: "diff --git a/x.py b/x.py\n+bad()")
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()")
 
     def fake_run_agy(prompt, *, allow_edits=False, capture=False):
         agy_calls.append((prompt, allow_edits, capture))
@@ -91,6 +91,7 @@ def test_ai_review_fix_then_continue(monkeypatch):
 def test_push_branch_blocks_when_dirty(monkeypatch):
     run_calls = []
 
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feature-1")
     monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: True)
     monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
 
@@ -136,3 +137,52 @@ def test_run_agy_builds_valid_cli_flags(monkeypatch):
         "fix it",
     ]
     assert recorded[1][1]["stdin"] == subprocess.DEVNULL
+
+
+@pytest.mark.parametrize(
+    ("branch", "base_branch"),
+    [
+        ("", "main"),
+        ("main", "main"),
+        ("master", "main"),
+        ("develop", "develop"),
+    ],
+)
+def test_ensure_feature_branch_blocks_protected_and_detached(monkeypatch, branch, base_branch):
+    monkeypatch.setattr(cli, "get_current_branch", lambda: branch)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.ensure_feature_branch(base_branch)
+
+    assert "git switch -c" in str(exc_info.value)
+
+
+def test_ensure_feature_branch_allows_feature(monkeypatch):
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feature-1")
+    assert cli.ensure_feature_branch("main") == "feature-1"
+
+
+def test_get_base_branch_detects_origin_head_and_falls_back(monkeypatch):
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="origin/master\n"),
+    )
+    assert cli.get_base_branch() == "master"
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    assert cli.get_base_branch() == "main"
+
+
+def test_rebase_stage_fetches_only_base_branch(monkeypatch):
+    run_calls = []
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+
+    stages = dict(cli.build_stages(2, "master"))
+    stages["rebase"]()
+
+    assert run_calls == ["git fetch origin master && git rebase origin/master"]
