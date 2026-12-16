@@ -454,7 +454,7 @@ def test_ai_review_handles_keyboard_interrupt_cleanly(monkeypatch):
 
 
 def test_main_checks_rebase_before_detached_head(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["pitstop", "--local"])
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--local"])
     monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
     monkeypatch.setattr(cli.os, "chdir", lambda path: None)
     monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: True)
@@ -533,3 +533,43 @@ def test_run_uses_argv_without_shell(monkeypatch):
 
     assert recorded == [(["git", "status"], {"check": True})]
     assert "shell" not in recorded[0][1]
+
+
+def test_main_without_subcommand_prints_help_and_does_not_run(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["pitstop"])
+    monkeypatch.setattr(
+        cli,
+        "get_repo_root",
+        lambda: pytest.fail("get_repo_root should not run without 'run' subcommand"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage: pitstop" in err
+    assert "run" in err
+
+
+def test_cli_version_flag(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["pitstop", "--version"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 0
+    assert f"pitstop {cli.get_version()}" in capsys.readouterr().out
+
+
+def test_build_parser_run_subcommand_flags():
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["run", "--from", "review", "--local", "--no-fix", "--max-fix", "1", "--agent", "codex"]
+    )
+    assert args.command == "run"
+    assert args.start_from == "review"
+    assert args.local is True
+    assert args.no_fix is True
+    assert args.max_fix == 1
+    assert args.agent == "codex"
