@@ -1,3 +1,4 @@
+import json
 import subprocess
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ def test_run_with_fix_passes_without_calling_ai(monkeypatch):
     calls = []
 
     monkeypatch.setattr(cli, "run_capture", lambda cmd: (0, ""))
-    monkeypatch.setattr(cli, "run_agy", lambda *args, **kwargs: calls.append((args, kwargs)) or "")
+    monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: calls.append((args, kwargs)) or "")
 
     cli.run_with_fix("pytest", max_attempts=2)
     assert calls == []
@@ -23,7 +24,7 @@ def test_run_with_fix_recovers_after_ai_edit(monkeypatch):
     monkeypatch.setattr(cli, "run_capture", lambda cmd: next(outcomes))
     monkeypatch.setattr(
         cli,
-        "run_agy",
+        "run_agent",
         lambda prompt, **kwargs: agy_calls.append((prompt, kwargs)) or "",
     )
 
@@ -41,7 +42,7 @@ def test_run_with_fix_stops_after_max_attempts(monkeypatch):
     monkeypatch.setattr(cli, "run_capture", lambda cmd: (1, "lint error"))
     monkeypatch.setattr(
         cli,
-        "run_agy",
+        "run_agent",
         lambda prompt, **kwargs: agy_calls.append(prompt) or "",
     )
 
@@ -55,7 +56,7 @@ def test_run_with_fix_zero_attempts_raises_called_process_error(monkeypatch):
     agy_calls = []
 
     monkeypatch.setattr(cli, "run_capture", lambda cmd: (2, "failed"))
-    monkeypatch.setattr(cli, "run_agy", lambda *args, **kwargs: agy_calls.append(args) or "")
+    monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: agy_calls.append(args) or "")
 
     with pytest.raises(subprocess.CalledProcessError) as exc_info:
         cli.run_with_fix("pytest", max_attempts=0)
@@ -71,20 +72,24 @@ def test_ai_review_fix_then_continue(monkeypatch):
 
     monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()")
 
-    def fake_run_agy(prompt, *, allow_edits=False, capture=False):
-        agy_calls.append((prompt, allow_edits, capture))
+    def fake_run_agent(prompt, *, agent="agy", allow_edits=False, capture=False):
+        agy_calls.append((prompt, agent, allow_edits, capture))
         return "Bug found in x.py" if capture else ""
 
-    monkeypatch.setattr(cli, "run_agy", fake_run_agy)
-    monkeypatch.setattr(cli, "run_with_fix", lambda cmd, max_attempts=2: fix_cmds.append(cmd))
+    monkeypatch.setattr(cli, "run_agent", fake_run_agent)
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts=2, agent="agy": fix_cmds.append(cmd),
+    )
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
 
     cli.ai_review(max_fix_attempts=2)
 
     assert len(agy_calls) == 3
-    assert agy_calls[0][1] is False and agy_calls[0][2] is True
-    assert agy_calls[1][1] is True and "Bug found in x.py" in agy_calls[1][0]
-    assert agy_calls[2][1] is False and agy_calls[2][2] is True
+    assert agy_calls[0][2] is False and agy_calls[0][3] is True
+    assert agy_calls[1][2] is True and "Bug found in x.py" in agy_calls[1][0]
+    assert agy_calls[2][2] is False and agy_calls[2][3] is True
     assert fix_cmds == [cli.LINT_CMD, cli.TEST_CMD]
 
 
@@ -112,31 +117,116 @@ def test_run_capture_merges_output(monkeypatch):
     assert output == "out\nerr"
 
 
-def test_run_agy_builds_valid_cli_flags(monkeypatch):
+def test_run_agent_agy_uses_stream_json_stdin(monkeypatch):
     recorded = []
+    ndjson_out = "\n".join(
+        [
+            json.dumps({"event": "init", "session": "1"}),
+            json.dumps({"event": "step_update", "step_update": {"text_delta": "Hel"}}),
+            json.dumps({"event": "step_update", "step_update": {"text_delta": "lo!"}}),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS"}}),
+        ]
+    )
 
     def fake_run(cmd, **kwargs):
         recorded.append((cmd, kwargs))
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        return SimpleNamespace(returncode=0, stdout=ndjson_out, stderr="")
 
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
 
-    out = cli.run_agy("hello", allow_edits=False, capture=True)
-    assert out == "ok"
-    assert recorded[0][0] == ["agy", "--disable-slash-commands", "-p", "hello"]
-    assert recorded[0][1]["stdin"] == subprocess.DEVNULL
+    out = cli.run_agent("review diff", agent="agy", allow_edits=False, capture=True)
+    assert out == "Hello!"
+    cmd0, kw0 = recorded[0]
+    assert cmd0 == [
+        "agy",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
+    assert "review diff" not in " ".join(cmd0)
+    assert json.loads(kw0["input"]) == {
+        "event": "user",
+        "message": {"content": "review diff"},
+    }
 
-    out_edit = cli.run_agy("fix it", allow_edits=True, capture=False)
+    out_edit = cli.run_agent("fix it", agent="agy", allow_edits=True, capture=False)
     assert out_edit == ""
     assert recorded[1][0] == [
         "agy",
         "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
         "--mode",
         "accept-edits",
-        "-p",
-        "fix it",
     ]
-    assert recorded[1][1]["stdin"] == subprocess.DEVNULL
+
+
+def test_run_agent_codex_uses_plain_stdin(monkeypatch):
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0, stdout="codex review", stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    out = cli.run_agent("review diff", agent="codex", allow_edits=False, capture=True)
+    assert out == "codex review"
+    assert recorded[0][0] == ["codex", "exec", "-s", "read-only", "-"]
+    assert recorded[0][1]["input"] == "review diff"
+
+    out_edit = cli.run_agent("fix bug", agent="codex", allow_edits=True, capture=False)
+    assert out_edit == ""
+    assert recorded[1][0] == ["codex", "exec", "--full-auto", "-"]
+    assert recorded[1][1]["input"] == "fix bug"
+
+
+def test_truncate_text_head_and_tail():
+    assert cli.truncate_text("abc", limit=5) == "abc"
+
+    head = cli.truncate_text("abcdefghij", limit=4, keep_tail=False)
+    assert head.startswith("abcd")
+    assert "первые 4 из 10" in head
+
+    tail = cli.truncate_text("abcdefghij", limit=4, keep_tail=True)
+    assert tail.endswith("ghij")
+    assert "последние 4 из 10" in tail
+
+
+def test_get_diff_excludes_lock_files(monkeypatch):
+    calls = []
+
+    def fake_check_output(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["git", "merge-base"]:
+            return "abc123\n"
+        return "diff output"
+
+    monkeypatch.setattr(cli.subprocess, "check_output", fake_check_output)
+
+    diff = cli.get_diff("main")
+    assert diff == "diff output"
+    assert calls[1] == ["git", "diff", "abc123", "--", ".", *cli.DIFF_EXCLUDES]
+
+
+def test_resolve_agent_priority_and_detection(monkeypatch):
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None)
+    assert cli.resolve_agent(None) == "codex"
+
+    monkeypatch.setenv("PITSTOP_AGENT", "agy")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    assert cli.resolve_agent(None) == "agy"
+    assert cli.resolve_agent("codex") == "codex"
+
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    with pytest.raises(SystemExit):
+        cli.resolve_agent(None)
 
 
 @pytest.mark.parametrize(

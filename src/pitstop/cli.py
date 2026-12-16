@@ -1,4 +1,7 @@
 import argparse
+import json
+import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -7,6 +10,14 @@ LINT_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
 STAGE_NAMES = ("rebase", "lint", "test", "review", "push", "pr")
 PROTECTED_BRANCHES = ("main", "master")
+AGENT_NAMES = ("agy", "codex")
+MAX_CONTEXT_CHARS = 100_000
+DIFF_EXCLUDES = (
+    ":(exclude)*.lock",
+    ":(exclude)package-lock.json",
+    ":(exclude)pnpm-lock.yaml",
+    ":(exclude)yarn.lock",
+)
 
 
 def run(cmd: str) -> None:
@@ -25,16 +36,125 @@ def run_capture(cmd: str) -> tuple[int, str]:
     return result.returncode, output
 
 
-def run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) -> str:
-    """Запускает agy в неинтерактивном режиме (-p), передавая промпт аргументом -p."""
-    cmd = ["agy", "--disable-slash-commands"]
+def truncate_text(
+    text: str, limit: int = MAX_CONTEXT_CHARS, *, keep_tail: bool = False
+) -> str:
+    """Обрезает слишком длинный diff или лог, сохраняя начало или конец."""
+    if len(text) <= limit:
+        return text
+    if keep_tail:
+        return f"... [обрезано: показаны последние {limit} из {len(text)} символов]\n\n{text[-limit:]}"
+    return f"{text[:limit]}\n\n... [обрезано: показаны первые {limit} из {len(text)} символов]"
+
+
+def parse_agy_stream(raw_stdout: str) -> str:
+    """Собирает итоговый текст ответа из NDJSON-потока agy (--output-format stream-json)."""
+    chunks: list[str] = []
+    fallback = ""
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        event = obj.get("event")
+        if event == "step_update":
+            step_update = obj.get("step_update")
+            if isinstance(step_update, dict):
+                delta = step_update.get("text_delta")
+                if isinstance(delta, str):
+                    chunks.append(delta)
+        elif event == "result":
+            result = obj.get("result")
+            if isinstance(result, dict):
+                for key in ("response", "text"):
+                    val = result.get(key)
+                    if isinstance(val, str) and val:
+                        fallback = val
+                        break
+    return "".join(chunks) or fallback
+
+
+def detect_agent() -> str:
+    """Находит первый доступный в PATH AI-агент из AGENT_NAMES."""
+    for name in AGENT_NAMES:
+        if shutil.which(name):
+            return name
+    sys.exit(f"\n❌ Не найден ни один AI-агент ({', '.join(AGENT_NAMES)}).")
+
+
+def resolve_agent(requested: str | None) -> str:
+    """Определяет AI-агента: флаг --agent > PITSTOP_AGENT > автоопределение."""
+    agent = requested or os.environ.get("PITSTOP_AGENT") or detect_agent()
+    if agent not in AGENT_NAMES:
+        sys.exit(
+            f"\n❌ Неизвестный AI-агент '{agent}'. Доступны: {', '.join(AGENT_NAMES)}."
+        )
+    if not shutil.which(agent):
+        sys.exit(f"\n❌ Команда '{agent}' не найдена в PATH.")
+    return agent
+
+
+def _run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) -> str:
+    """Запускает agy, передавая промпт через stdin в формате stream-json."""
+    cmd = [
+        "agy",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
     if allow_edits:
         cmd.extend(["--mode", "accept-edits"])
-    cmd.extend(["-p", prompt])
+
+    payload = (
+        json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False)
+        + "\n"
+    )
+    res = subprocess.run(
+        cmd,
+        input=payload,
+        text=True,
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    text = parse_agy_stream(res.stdout)
+    if res.returncode != 0:
+        err_out = text or res.stdout
+        if err_out:
+            print(err_out, end="" if err_out.endswith("\n") else "\n")
+        if res.stderr:
+            print(res.stderr, end="", file=sys.stderr)
+        raise subprocess.CalledProcessError(res.returncode, cmd)
 
     if capture:
+        return text
+    if text:
+        print(text)
+    return ""
+
+
+def _run_codex(prompt: str, *, allow_edits: bool = False, capture: bool = False) -> str:
+    """Запускает codex exec, передавая промпт обычным текстом через stdin ('-')."""
+    cmd = (
+        ["codex", "exec", "--full-auto", "-"]
+        if allow_edits
+        else ["codex", "exec", "-s", "read-only", "-"]
+    )
+    if capture:
         res = subprocess.run(
-            cmd, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False
+            cmd,
+            input=prompt,
+            text=True,
+            errors="replace",
+            capture_output=True,
+            check=False,
         )
         if res.returncode != 0:
             if res.stdout:
@@ -44,25 +164,41 @@ def run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) ->
             raise subprocess.CalledProcessError(res.returncode, cmd)
         return res.stdout
 
-    subprocess.run(cmd, stdin=subprocess.DEVNULL, text=True, check=True)
+    subprocess.run(cmd, input=prompt, text=True, errors="replace", check=True)
     return ""
 
 
-def run_with_fix(cmd: str, max_attempts: int = 2) -> None:
-    """Запускает команду и при ошибке просит agy исправить код, затем повторяет."""
+def run_agent(
+    prompt: str,
+    *,
+    agent: str = "agy",
+    allow_edits: bool = False,
+    capture: bool = False,
+) -> str:
+    """Запускает выбранный AI-агент, передавая промпт через stdin."""
+    if agent == "agy":
+        return _run_agy(prompt, allow_edits=allow_edits, capture=capture)
+    if agent == "codex":
+        return _run_codex(prompt, allow_edits=allow_edits, capture=capture)
+    raise ValueError(f"Unsupported agent: {agent}")
+
+
+def run_with_fix(cmd: str, max_attempts: int = 2, agent: str = "agy") -> None:
+    """Запускает команду и при ошибке просит AI-агента исправить код, затем повторяет."""
     returncode, output = run_capture(cmd)
 
     for attempt in range(1, max_attempts + 1):
         if returncode == 0:
             return
-        print(f"\n🔧 Попытка автоисправления {attempt}/{max_attempts} через agy...")
+        print(f"\n🔧 Попытка автоисправления {attempt}/{max_attempts} через {agent}...")
+        truncated = truncate_text(output, keep_tail=True)
         fix_prompt = (
             f"Команда `{cmd}` завершилась с ошибкой:\n\n"
-            f"```\n{output}\n```\n\n"
+            f"```\n{truncated}\n```\n\n"
             "Внеси минимальные правки в файлы проекта, чтобы исправить эту ошибку. "
             "Не запускай shell-команды самостоятельно — pitstop перезапустит проверку сразу после твоих правок."
         )
-        run_agy(fix_prompt, allow_edits=True)
+        run_agent(fix_prompt, agent=agent, allow_edits=True)
         returncode, output = run_capture(cmd)
 
     if returncode != 0:
@@ -115,14 +251,24 @@ def has_uncommitted_changes() -> bool:
 
 
 def get_diff(base_branch: str = "main") -> str:
-    """Возвращает diff относительно точки ответвления от origin/<base_branch> (включая рабочие правки)."""
+    """Возвращает diff относительно точки ответвления от origin/<base_branch>, исключая lock-файлы."""
     base = subprocess.check_output(
-        ["git", "merge-base", f"origin/{base_branch}", "HEAD"], text=True
+        ["git", "merge-base", f"origin/{base_branch}", "HEAD"],
+        text=True,
+        errors="replace",
     ).strip()
-    return subprocess.check_output(["git", "diff", base], text=True)
+    return subprocess.check_output(
+        ["git", "diff", base, "--", ".", *DIFF_EXCLUDES],
+        text=True,
+        errors="replace",
+    )
 
 
-def ai_review(max_fix_attempts: int = 2, base_branch: str = "main") -> None:
+def ai_review(
+    max_fix_attempts: int = 2,
+    base_branch: str = "main",
+    agent: str = "agy",
+) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
     review_prompt = (
         "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
@@ -134,13 +280,18 @@ def ai_review(max_fix_attempts: int = 2, base_branch: str = "main") -> None:
             print(f"Нет изменений относительно origin/{base_branch}.")
             return
 
-        print("\n🤖 Запускаю AI-ревью через agy...")
-        review = run_agy(f"{review_prompt}\n\n```diff\n{diff}\n```", capture=True)
+        truncated_diff = truncate_text(diff)
+        print(f"\n🤖 Запускаю AI-ревью через {agent}...")
+        review = run_agent(
+            f"{review_prompt}\n\n```diff\n{truncated_diff}\n```",
+            agent=agent,
+            capture=True,
+        )
         if review:
             print(review)
 
         answer = input(
-            "\nДальше? [y — продолжить / f — исправить через agy / N — стоп]: "
+            f"\nДальше? [y — продолжить / f — исправить через {agent} / N — стоп]: "
         ).strip().lower()
 
         if answer == "y":
@@ -153,9 +304,9 @@ def ai_review(max_fix_attempts: int = 2, base_branch: str = "main") -> None:
                 "Не запускай shell-команды самостоятельно.\n\n"
                 f"{review}"
             )
-            run_agy(fix_prompt, allow_edits=True)
-            run_with_fix(LINT_CMD, max_fix_attempts)
-            run_with_fix(TEST_CMD, max_fix_attempts)
+            run_agent(fix_prompt, agent=agent, allow_edits=True)
+            run_with_fix(LINT_CMD, max_fix_attempts, agent)
+            run_with_fix(TEST_CMD, max_fix_attempts, agent)
             continue
 
         sys.exit("Остановлено пользователем на стадии review.")
@@ -173,14 +324,16 @@ def push_branch(base_branch: str = "main") -> None:
 
 
 def build_stages(
-    max_fix_attempts: int, base_branch: str = "main"
+    max_fix_attempts: int,
+    base_branch: str = "main",
+    agent: str = "agy",
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     return [
         ("rebase", lambda: run(f"git fetch origin {base_branch} && git rebase origin/{base_branch}")),
-        ("lint", lambda: run_with_fix(LINT_CMD, max_fix_attempts)),
-        ("test", lambda: run_with_fix(TEST_CMD, max_fix_attempts)),
-        ("review", lambda: ai_review(max_fix_attempts, base_branch)),
+        ("lint", lambda: run_with_fix(LINT_CMD, max_fix_attempts, agent)),
+        ("test", lambda: run_with_fix(TEST_CMD, max_fix_attempts, agent)),
+        ("review", lambda: ai_review(max_fix_attempts, base_branch, agent)),
         ("push", lambda: push_branch(base_branch)),
         ("pr", lambda: run("gh pr create --fill")),
     ]
@@ -211,15 +364,22 @@ def main() -> None:
         default=2,
         help="Максимум попыток автоисправления на стадию (по умолчанию 2)",
     )
+    parser.add_argument(
+        "--agent",
+        choices=AGENT_NAMES,
+        default=None,
+        help="AI-агент: agy или codex (по умолчанию автоопределение)",
+    )
     args = parser.parse_args()
 
     base_branch = get_base_branch()
     ensure_feature_branch(base_branch)
 
     max_fix = 0 if args.no_fix else max(0, args.max_fix)
+    agent = "agy" if args.start_from in ("push", "pr") else resolve_agent(args.agent)
 
     started = False
-    for name, fn in build_stages(max_fix, base_branch):
+    for name, fn in build_stages(max_fix, base_branch, agent):
         if name == args.start_from:
             started = True
         if not started:
