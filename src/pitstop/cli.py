@@ -30,8 +30,16 @@ def run(cmd: str) -> None:
 def run_capture(cmd: str) -> tuple[int, str]:
     """Запускает shell-команду, печатает вывод и возвращает (код_возврата, вывод)."""
     print(f"\n▶ {cmd}")
-    result = subprocess.run(cmd, shell=True, text=True, capture_output=True, check=False)
-    output = (result.stdout + result.stderr).strip()
+    result = subprocess.run(
+        cmd,
+        shell=True,
+        text=True,
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    output = (result.stdout or "").strip()
     if output:
         print(output)
     return result.returncode, output
@@ -335,14 +343,25 @@ def ai_review(
         if review:
             print(review)
 
-        answer = input(
+        prompt_text = (
             f"\nДальше? [y — продолжить / f — исправить через {agent} / N — стоп]: "
-        ).strip().lower()
+            if max_fix_attempts > 0
+            else "\nДальше? [y — продолжить / N — стоп]: "
+        )
+        try:
+            answer = input(prompt_text).strip().lower()
+        except EOFError:
+            sys.exit(
+                "\nОстановлено на стадии review: нет интерактивного ввода. "
+                "Запусти в обычном терминале."
+            )
+        except KeyboardInterrupt:
+            sys.exit("\nОстановлено пользователем на стадии review.")
 
         if answer == "y":
             return
 
-        if answer == "f":
+        if answer == "f" and max_fix_attempts > 0:
             fix_prompt = (
                 "По результатам код-ревью ниже исправь только реальные баги и риски "
                 "минимальными правками в файлах проекта. "

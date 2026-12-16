@@ -107,14 +107,20 @@ def test_push_branch_blocks_when_dirty(monkeypatch):
 
 
 def test_run_capture_merges_output(monkeypatch):
-    monkeypatch.setattr(
-        cli.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="out\n", stderr="err\n"),
-    )
+    recorded = {}
+
+    def fake_run(*args, **kwargs):
+        recorded["kwargs"] = kwargs
+        return SimpleNamespace(returncode=1, stdout="out\nerr\n", stderr=None)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
     code, output = cli.run_capture("echo test")
     assert code == 1
     assert output == "out\nerr"
+    assert recorded["kwargs"]["stdout"] == subprocess.PIPE
+    assert recorded["kwargs"]["stderr"] == subprocess.STDOUT
+    assert recorded["kwargs"]["errors"] == "replace"
 
 
 def test_run_agent_agy_uses_stream_json_stdin(monkeypatch):
@@ -380,3 +386,50 @@ def test_create_pr_creates_when_missing_or_closed(monkeypatch):
     cli.create_pr()
 
     assert run_calls == ["gh pr create --fill", "gh pr create --fill"]
+
+
+def test_ai_review_no_fix_hides_and_rejects_f(monkeypatch):
+    prompts = []
+    agent_calls = []
+
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x")
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: agent_calls.append(kwargs) or "Some review",
+    )
+
+    def fake_input(prompt_text):
+        prompts.append(prompt_text)
+        return "f"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    with pytest.raises(SystemExit):
+        cli.ai_review(max_fix_attempts=0)
+
+    assert len(prompts) == 1
+    assert "f —" not in prompts[0]
+    assert len(agent_calls) == 1
+
+
+def test_ai_review_handles_eof_cleanly(monkeypatch):
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x")
+    monkeypatch.setattr(cli, "run_agent", lambda prompt, **kwargs: "Some review")
+    monkeypatch.setattr("builtins.input", lambda _: (_ for _ in ()).throw(EOFError()))
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.ai_review()
+
+    assert "нет интерактивного ввода" in str(exc_info.value)
+
+
+def test_ai_review_handles_keyboard_interrupt_cleanly(monkeypatch):
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x")
+    monkeypatch.setattr(cli, "run_agent", lambda prompt, **kwargs: "Some review")
+    monkeypatch.setattr("builtins.input", lambda _: (_ for _ in ()).throw(KeyboardInterrupt()))
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.ai_review()
+
+    assert "Остановлено пользователем" in str(exc_info.value)
