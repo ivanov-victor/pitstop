@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pitstop import cli
+from pitstop import cli, pr
 
 
 def test_run_with_fix_passes_without_calling_ai(monkeypatch):
@@ -379,9 +379,35 @@ def test_create_pr_skips_when_open_pr_exists(monkeypatch, capsys):
 
 
 def test_create_pr_creates_when_missing_or_closed(monkeypatch):
-    run_calls = []
+    gh_creates = []
+    answers = iter(["y", "y"])
+
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
-    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: improve pr",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: improve pr", "summary": "- Updated x.py", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda base_branch, title, body: gh_creates.append((base_branch, title, body)),
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
 
     monkeypatch.setattr(
         cli.subprocess,
@@ -400,10 +426,215 @@ def test_create_pr_creates_when_missing_or_closed(monkeypatch):
     )
     cli.create_pr()
 
-    assert run_calls == [
-        ["gh", "pr", "create", "--fill"],
-        ["gh", "pr", "create", "--fill"],
-    ]
+    assert len(gh_creates) == 2
+    assert gh_creates[0][0] == "main"
+    assert gh_creates[0][1] == "feat: improve pr"
+    assert "## Summary" in gh_creates[0][2]
+    assert "## Verification" in gh_creates[0][2]
+
+
+def test_create_pr_fallback_fill_option(monkeypatch):
+    run_calls = []
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: x",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(cli, "run_agent", lambda prompt, **kwargs: "not json")
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+    monkeypatch.setattr("builtins.input", lambda _: "f")
+
+    cli.create_pr()
+
+    assert run_calls == [["gh", "pr", "create", "--fill"]]
+
+
+def test_create_pr_edit_then_create(monkeypatch):
+    gh_creates = []
+    answers = iter(["e", "y"])
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: x",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: initial", "summary": "- Old summary", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "edit_draft_in_editor",
+        lambda draft: pr.PRDraft(title="feat: edited", body="## Summary\n\nEdited body"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda base_branch, title, body: gh_creates.append((base_branch, title, body)),
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    cli.create_pr()
+
+    assert gh_creates == [("main", "feat: edited", "## Summary\n\nEdited body")]
+
+
+@pytest.mark.parametrize(
+    "user_action",
+    [
+        lambda _: "n",
+        lambda _: (_ for _ in ()).throw(EOFError()),
+        lambda _: (_ for _ in ()).throw(KeyboardInterrupt()),
+    ],
+)
+def test_create_pr_cancels_cleanly(monkeypatch, user_action):
+    gh_creates = []
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: x",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: x", "summary": "- Sum", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda *args, **kwargs: gh_creates.append(args),
+    )
+    monkeypatch.setattr("builtins.input", user_action)
+
+    with pytest.raises(SystemExit):
+        cli.create_pr()
+
+    assert gh_creates == []
+
+
+def test_create_pr_preview_only_skips_gh_and_input(monkeypatch, capsys):
+    gh_creates = []
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/preview",
+            "head_sha": "def5678",
+            "merge_base": "000111",
+            "commits": "- def5678 feat: preview",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 2",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: preview", "summary": "- Added preview", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda _: pytest.fail("input() must not be called in preview_only mode"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda *args, **kwargs: gh_creates.append(args),
+    )
+
+    cli.create_pr(preview_only=True)
+
+    out = capsys.readouterr().out
+    assert "Title: feat: preview" in out
+    assert "--pr-preview" in out
+    assert gh_creates == []
+
+
+def test_main_from_pr_with_preview_resolves_agent_and_skips_push(monkeypatch):
+    resolved_agents = []
+    executed_stages = []
+    captured_reports = []
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "pr", "--pr-preview", "--pr-lang", "ru"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(
+        cli,
+        "resolve_agent",
+        lambda requested: resolved_agents.append(requested) or "codex",
+    )
+
+    def fake_create_pr(base_branch="main", agent="agy", report=None, *, pr_lang="en", preview_only=False):
+        executed_stages.append(("pr", base_branch, agent, pr_lang, preview_only))
+        captured_reports.append(report)
+
+    monkeypatch.setattr(cli, "create_pr", fake_create_pr)
+    monkeypatch.setattr(
+        cli,
+        "push_branch",
+        lambda *args, **kwargs: pytest.fail("push_branch should be skipped with --pr-preview"),
+    )
+
+    cli.main()
+
+    assert resolved_agents == [None]
+    assert executed_stages == [("pr", "main", "codex", "ru", True)]
+    report = captured_reports[0]
+    assert [s.name for s in report.stages] == ["rebase", "lint", "test", "review"]
+    assert all(s.status == "not_run" for s in report.stages)
 
 
 def test_ai_review_no_fix_hides_and_rejects_f(monkeypatch):
@@ -565,7 +796,20 @@ def test_cli_version_flag(monkeypatch, capsys):
 def test_build_parser_run_subcommand_flags():
     parser = cli.build_parser()
     args = parser.parse_args(
-        ["run", "--from", "review", "--local", "--no-fix", "--max-fix", "1", "--agent", "codex"]
+        [
+            "run",
+            "--from",
+            "review",
+            "--local",
+            "--no-fix",
+            "--max-fix",
+            "1",
+            "--agent",
+            "codex",
+            "--pr-lang",
+            "ru",
+            "--pr-preview",
+        ]
     )
     assert args.command == "run"
     assert args.start_from == "review"
@@ -573,3 +817,5 @@ def test_build_parser_run_subcommand_flags():
     assert args.no_fix is True
     assert args.max_fix == 1
     assert args.agent == "codex"
+    assert args.pr_lang == "ru"
+    assert args.pr_preview is True

@@ -9,6 +9,20 @@ from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from pitstop.pr import (
+    DEFAULT_PR_LANG,
+    PR_LANGS,
+    PRE_PR_STAGES,
+    PipelineReport,
+    StageRecord,
+    draft_pr,
+    edit_draft_in_editor,
+    extract_command_summary,
+    format_pr_preview,
+    get_pr_git_context,
+    resolve_pr_lang,
+)
+
 LINT_CHECK_CMD = "ruff check ."
 LINT_FIX_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
@@ -222,13 +236,15 @@ def run_agent(
     raise ValueError(f"Unsupported agent: {agent}")
 
 
-def run_with_fix(cmd: str, max_attempts: int = 2, agent: str = "agy") -> None:
+def run_with_fix(
+    cmd: str, max_attempts: int = 2, agent: str = "agy"
+) -> tuple[int, str]:
     """Запускает команду и при ошибке просит AI-агента исправить код, затем повторяет."""
     returncode, output = run_capture(cmd)
 
     for attempt in range(1, max_attempts + 1):
         if returncode == 0:
-            return
+            return attempt - 1, output
         print(f"\n🔧 Попытка автоисправления {attempt}/{max_attempts} через {agent}...")
         truncated = truncate_text(output, keep_tail=True)
         fix_prompt = (
@@ -246,6 +262,33 @@ def run_with_fix(cmd: str, max_attempts: int = 2, agent: str = "agy") -> None:
         sys.exit(
             f"\n❌ Команда '{cmd}' не прошла после {max_attempts} попыток автоисправления."
         )
+    return max_attempts, output
+
+
+def _run_checked_stage(
+    name: str,
+    cmd: str,
+    max_fix_attempts: int,
+    agent: str,
+    report: PipelineReport | None = None,
+) -> None:
+    """Запускает проверку через run_with_fix и фиксирует результат в PipelineReport."""
+    res = run_with_fix(cmd, max_fix_attempts, agent)
+    if report is None:
+        return
+    if isinstance(res, tuple) and len(res) == 2:
+        attempts, output = res
+    else:
+        attempts, output = 0, ""
+    report.record(
+        StageRecord(
+            name=name,
+            status="passed",
+            command=cmd,
+            fix_attempts=attempts,
+            summary=extract_command_summary(cmd, output),
+        )
+    )
 
 
 def get_base_branch() -> str:
@@ -373,16 +416,26 @@ def ai_review(
     max_fix_attempts: int = 2,
     base_branch: str = "main",
     agent: str = "agy",
+    report: PipelineReport | None = None,
 ) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
     review_prompt = (
         "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
     )
+    fix_rounds = 0
 
     while True:
         diff = get_diff(base_branch)
         if not diff.strip():
             print(f"Нет изменений относительно origin/{base_branch}.")
+            if report is not None:
+                report.record(
+                    StageRecord(
+                        name="review",
+                        status="skipped",
+                        summary=f"no changes vs origin/{base_branch}",
+                    )
+                )
             return
 
         truncated_diff = truncate_text(diff)
@@ -415,9 +468,19 @@ def ai_review(
             sys.exit("\nОстановлено пользователем на стадии review.")
 
         if answer == "y":
+            if report is not None:
+                report.record(
+                    StageRecord(
+                        name="review",
+                        status="passed",
+                        fix_attempts=fix_rounds,
+                        summary=f"approved by user ({agent})",
+                    )
+                )
             return
 
         if answer == "f" and max_fix_attempts > 0:
+            fix_rounds += 1
             fix_prompt = (
                 "По результатам код-ревью ниже исправь только реальные баги и риски "
                 "минимальными правками в файлах проекта. "
@@ -425,8 +488,14 @@ def ai_review(
                 f"{review}"
             )
             run_agent(fix_prompt, agent=agent, allow_edits=True)
-            run_with_fix(get_lint_cmd(max_fix_attempts), max_fix_attempts, agent)
-            run_with_fix(TEST_CMD, max_fix_attempts, agent)
+            _run_checked_stage(
+                "lint",
+                get_lint_cmd(max_fix_attempts),
+                max_fix_attempts,
+                agent,
+                report,
+            )
+            _run_checked_stage("test", TEST_CMD, max_fix_attempts, agent, report)
             continue
 
         sys.exit("Остановлено пользователем на стадии review.")
@@ -443,48 +512,181 @@ def push_branch(base_branch: str = "main") -> None:
     run(["git", "push", "--force-with-lease", "-u", "origin", "HEAD"])
 
 
-def create_pr() -> None:
-    """Создаёт PR через gh, либо пропускает стадию, если gh нет или PR уже открыт."""
-    if not shutil.which("gh"):
-        print(
-            "\n⏭ Пропуск стадии pr: утилита 'gh' не найдена "
-            "(открой PR по ссылке из вывода git push выше или установи gh)."
-        )
-        return
+def run_gh_pr_create(base_branch: str, title: str, body: str) -> None:
+    """Создаёт PR через gh, передавая тело через stdin."""
+    cmd = [
+        "gh",
+        "pr",
+        "create",
+        "--base",
+        base_branch,
+        "--title",
+        title,
+        "--body-file",
+        "-",
+    ]
+    print(f"\n▶ {shlex.join(cmd)}")
+    subprocess.run(cmd, input=body, text=True, check=True)
 
-    view = subprocess.run(
-        ["gh", "pr", "view", "--json", "url,state"],
-        text=True,
-        errors="replace",
-        capture_output=True,
-        check=False,
-    )
-    if view.returncode == 0:
-        try:
-            pr_info = json.loads(view.stdout)
-        except json.JSONDecodeError:
-            pr_info = None
-        if isinstance(pr_info, dict) and pr_info.get("state") == "OPEN":
-            url = pr_info.get("url")
-            print(f"\nℹ️ PR уже открыт: {url}" if url else "\nℹ️ PR уже открыт.")
+
+def create_pr(
+    base_branch: str = "main",
+    agent: str = "agy",
+    report: PipelineReport | None = None,
+    *,
+    pr_lang: str = DEFAULT_PR_LANG,
+    preview_only: bool = False,
+) -> None:
+    """Генерирует структурированный PR, показывает превью и создаёт PR через gh."""
+    if not preview_only:
+        if not shutil.which("gh"):
+            print(
+                "\n⏭ Пропуск стадии pr: утилита 'gh' не найдена "
+                "(открой PR по ссылке из вывода git push выше или установи gh)."
+            )
             return
 
-    run(["gh", "pr", "create", "--fill"])
+        view = subprocess.run(
+            ["gh", "pr", "view", "--json", "url,state"],
+            text=True,
+            errors="replace",
+            capture_output=True,
+            check=False,
+        )
+        if view.returncode == 0:
+            try:
+                pr_info = json.loads(view.stdout)
+            except json.JSONDecodeError:
+                pr_info = None
+            if isinstance(pr_info, dict) and pr_info.get("state") == "OPEN":
+                url = pr_info.get("url")
+                print(f"\nℹ️ PR уже открыт: {url}" if url else "\nℹ️ PR уже открыт.")
+                return
+
+    git_ctx = get_pr_git_context(base_branch, DIFF_EXCLUDES)
+    if report is None:
+        report = PipelineReport(
+            base_branch=base_branch,
+            agent=agent,
+            started_from="pr",
+        )
+    if not report.head_branch:
+        report.head_branch = git_ctx.get("head_branch", "")
+    if not report.head_sha:
+        report.head_sha = git_ctx.get("head_sha", "")
+
+    if not git_ctx.get("diff", "").strip() and not git_ctx.get("commits", "").strip():
+        print(f"\n⏭ Пропуск стадии pr: нет изменений относительно origin/{base_branch}.")
+        return
+
+    print(f"\n📝 Генерирую описание PR ({pr_lang}) через {agent}...")
+    draft = draft_pr(
+        report,
+        agent=agent,
+        lang=pr_lang,
+        run_agent_fn=run_agent,
+        git_ctx=git_ctx,
+        truncate_fn=truncate_text,
+    )
+    if draft.used_fallback:
+        print(
+            "\n⚠️ Агент не вернул валидный JSON для PR — "
+            "использован детерминированный черновик."
+        )
+    print(format_pr_preview(draft))
+
+    if preview_only:
+        print("\nℹ️ Режим --pr-preview: PR не отправлен на GitHub.")
+        return
+
+    while True:
+        try:
+            answer = (
+                input(
+                    "\nСоздать PR? [y — создать / e — редактировать / f — gh --fill / N — отмена]: "
+                )
+                .strip()
+                .lower()
+            )
+        except EOFError:
+            sys.exit(
+                "\nОстановлено на стадии pr: нет интерактивного ввода. "
+                "Запусти в обычном терминале."
+            )
+        except KeyboardInterrupt:
+            sys.exit("\nСоздание PR отменено пользователем.")
+
+        if answer == "y":
+            run_gh_pr_create(base_branch, draft.title, draft.body)
+            return
+        if answer == "e":
+            draft = edit_draft_in_editor(draft)
+            print(format_pr_preview(draft))
+            continue
+        if answer == "f":
+            run(["gh", "pr", "create", "--fill"])
+            return
+
+        sys.exit("Создание PR отменено пользователем.")
+
+
+def _run_rebase_stage(base_branch: str, report: PipelineReport | None) -> None:
+    """Выполняет стадию rebase и при наличии report фиксирует факт её прохождения."""
+    rebase_branch(base_branch)
+    if report is not None:
+        report.record(
+            StageRecord(
+                name="rebase",
+                status="passed",
+                command=f"git rebase origin/{base_branch}",
+            )
+        )
 
 
 def build_stages(
     max_fix_attempts: int,
     base_branch: str = "main",
     agent: str = "agy",
+    report: PipelineReport | None = None,
+    *,
+    pr_lang: str = DEFAULT_PR_LANG,
+    pr_preview: bool = False,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     return [
-        ("rebase", lambda: rebase_branch(base_branch)),
-        ("lint", lambda: run_with_fix(get_lint_cmd(max_fix_attempts), max_fix_attempts, agent)),
-        ("test", lambda: run_with_fix(TEST_CMD, max_fix_attempts, agent)),
-        ("review", lambda: ai_review(max_fix_attempts, base_branch, agent)),
+        ("rebase", lambda: _run_rebase_stage(base_branch, report)),
+        (
+            "lint",
+            lambda: _run_checked_stage(
+                "lint",
+                get_lint_cmd(max_fix_attempts),
+                max_fix_attempts,
+                agent,
+                report,
+            ),
+        ),
+        (
+            "test",
+            lambda: _run_checked_stage(
+                "test",
+                TEST_CMD,
+                max_fix_attempts,
+                agent,
+                report,
+            ),
+        ),
+        ("review", lambda: ai_review(max_fix_attempts, base_branch, agent, report=report)),
         ("push", lambda: push_branch(base_branch)),
-        ("pr", create_pr),
+        (
+            "pr",
+            lambda: create_pr(
+                base_branch,
+                agent,
+                report,
+                pr_lang=pr_lang,
+                preview_only=pr_preview,
+            ),
+        ),
     ]
 
 
@@ -541,6 +743,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="AI-агент: agy или codex (по умолчанию автоопределение)",
     )
+    run_parser.add_argument(
+        "--pr-lang",
+        choices=PR_LANGS,
+        default=None,
+        help="Язык описания PR: en или ru (по умолчанию en, либо PITSTOP_PR_LANG)",
+    )
+    run_parser.add_argument(
+        "--pr-preview",
+        action="store_true",
+        help="Сгенерировать и показать черновик PR без push и без отправки на GitHub",
+    )
     return parser
 
 
@@ -558,18 +771,48 @@ def main() -> None:
     os.chdir(get_repo_root())
     ensure_no_rebase_in_progress()
     base_branch = get_base_branch()
-    ensure_feature_branch(base_branch)
+    branch = ensure_feature_branch(base_branch)
 
     max_fix = 0 if args.no_fix else max(0, args.max_fix)
-    agent = "agy" if args.start_from in ("push", "pr") else resolve_agent(args.agent)
+    pr_lang = resolve_pr_lang(args.pr_lang)
+    if args.start_from in ("push", "pr") and args.local and not args.pr_preview:
+        agent = "agy"
+    else:
+        agent = resolve_agent(args.agent)
+
+    report = PipelineReport(
+        base_branch=base_branch,
+        head_branch=branch,
+        agent=agent,
+        started_from=args.start_from,
+    )
 
     started = False
-    for name, fn in build_stages(max_fix, base_branch, agent):
+    for name, fn in build_stages(
+        max_fix,
+        base_branch,
+        agent,
+        report,
+        pr_lang=pr_lang,
+        pr_preview=args.pr_preview,
+    ):
         if name == args.start_from:
             started = True
         if not started:
+            if name in PRE_PR_STAGES:
+                report.record(
+                    StageRecord(
+                        name=name,
+                        status="not_run",
+                        summary=f"started from {args.start_from}",
+                    )
+                )
             continue
-        if args.local and name in ("push", "pr"):
+        if name == "push" and (args.local or args.pr_preview):
+            reason = "--pr-preview" if args.pr_preview else "--local"
+            print(f"\n⏭ Пропуск стадии {name} ({reason})")
+            continue
+        if name == "pr" and args.local and not args.pr_preview:
             print(f"\n⏭ Пропуск стадии {name} (--local)")
             continue
         print(f"\n=== Стадия: {name} ===")
@@ -582,7 +825,7 @@ def main() -> None:
             )
 
     print("\n✅ Все стадии пройдены.")
-    if args.local and has_uncommitted_changes():
+    if (args.local or args.pr_preview) and has_uncommitted_changes():
         print("\n💡 Есть незакоммиченные автоправки — проверь их через 'git diff' и закоммить.")
 
 
