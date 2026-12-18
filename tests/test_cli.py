@@ -273,6 +273,35 @@ def test_run_agent_passes_json_schema_and_cleans_temp_file(monkeypatch):
     assert not codex_records[1][1].exists()
 
 
+def test_parse_agy_stream_prefers_structured_output_over_text():
+    stream = "\n".join(
+        [
+            json.dumps({"event": "step_update", "step_update": {"text_delta": "Проверяю diff..."}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "Проверяю diff...",
+                        "structured_output": {
+                            "title": "feat(pr): add preview",
+                            "summary": "- Added --pr-preview",
+                            "risks": "",
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+
+    parsed = json.loads(cli.parse_agy_stream(stream))
+    assert parsed == {
+        "title": "feat(pr): add preview",
+        "summary": "- Added --pr-preview",
+        "risks": "",
+    }
+
+
 def test_truncate_text_head_and_tail():
     assert cli.truncate_text("abc", limit=5) == "abc"
 
@@ -501,6 +530,31 @@ def test_create_pr_creates_when_missing_or_closed(monkeypatch):
     assert gh_creates[0][1] == "feat: improve pr"
     assert "## Summary" in gh_creates[0][2]
     assert "## Verification" in gh_creates[0][2]
+
+
+def test_run_gh_pr_create_uses_temp_body_file_and_cleans_up(monkeypatch):
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        body_file = Path(cmd[cmd.index("--body-file") + 1])
+        assert body_file.exists()
+        assert body_file.read_text(encoding="utf-8") == "## Summary\n\nBody text"
+        assert "input" not in kwargs
+        recorded.append((cmd, body_file))
+        if len(recorded) == 2:
+            raise subprocess.CalledProcessError(1, cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    cli.run_gh_pr_create("main", "feat: temp file", "## Summary\n\nBody text")
+    assert recorded[0][0][:6] == ["gh", "pr", "create", "--base", "main", "--title"]
+    assert recorded[0][0][6] == "feat: temp file"
+    assert not recorded[0][1].exists()
+
+    with pytest.raises(subprocess.CalledProcessError):
+        cli.run_gh_pr_create("main", "feat: temp file", "## Summary\n\nBody text")
+    assert not recorded[1][1].exists()
 
 
 def test_create_pr_fallback_fill_option(monkeypatch):
@@ -752,6 +806,7 @@ def test_main_from_pr_with_preview_resolves_agent_and_skips_push(monkeypatch):
     executed_stages = []
     captured_reports = []
 
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
     monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "pr", "--pr-preview", "--pr-lang", "ru"])
     monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
     monkeypatch.setattr(cli.os, "chdir", lambda path: None)
@@ -830,6 +885,27 @@ def test_main_from_push_fails_when_explicit_agent_missing(monkeypatch):
         cli.main()
 
     assert "codex" in str(exc_info.value)
+
+
+def test_main_from_push_fails_when_env_agent_invalid(monkeypatch):
+    monkeypatch.setenv("PITSTOP_AGENT", "codeex")
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "push"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}" if name == "agy" else None)
+    monkeypatch.setattr(
+        cli,
+        "push_branch",
+        lambda base_branch: pytest.fail("push_branch should not run with invalid PITSTOP_AGENT"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert "codeex" in str(exc_info.value)
 
 
 def test_ai_review_no_fix_hides_and_rejects_f(monkeypatch):

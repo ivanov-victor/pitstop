@@ -89,6 +89,7 @@ def parse_agy_stream(raw_stdout: str) -> str:
     """Собирает итоговый текст ответа из NDJSON-потока agy (--output-format stream-json)."""
     chunks: list[str] = []
     fallback = ""
+    structured_output = ""
     for line in raw_stdout.splitlines():
         line = line.strip()
         if not line:
@@ -109,16 +110,15 @@ def parse_agy_stream(raw_stdout: str) -> str:
         elif event == "result":
             result = obj.get("result")
             if isinstance(result, dict):
+                structured = result.get("structured_output")
+                if isinstance(structured, dict):
+                    structured_output = json.dumps(structured, ensure_ascii=False)
                 for key in ("response", "text"):
                     val = result.get(key)
                     if isinstance(val, str) and val:
                         fallback = val
                         break
-                else:
-                    structured = result.get("structured_output")
-                    if isinstance(structured, dict):
-                        fallback = json.dumps(structured, ensure_ascii=False)
-    return "".join(chunks) or fallback
+    return structured_output or "".join(chunks) or fallback
 
 
 def detect_agent() -> str:
@@ -143,8 +143,9 @@ def resolve_agent(requested: str | None) -> str:
 
 def resolve_optional_agent(requested: str | None) -> str | None:
     """Пробует определить AI-агент, возвращая None при автоопределении без агента в PATH."""
-    if requested is not None:
-        return resolve_agent(requested)
+    explicit = requested or os.environ.get("PITSTOP_AGENT")
+    if explicit:
+        return resolve_agent(explicit)
     try:
         return resolve_agent(None)
     except SystemExit:
@@ -568,20 +569,27 @@ def push_branch(base_branch: str = "main") -> None:
 
 
 def run_gh_pr_create(base_branch: str, title: str, body: str) -> None:
-    """Создаёт PR через gh, передавая тело через stdin."""
-    cmd = [
-        "gh",
-        "pr",
-        "create",
-        "--base",
-        base_branch,
-        "--title",
-        title,
-        "--body-file",
-        "-",
-    ]
-    print(f"\n▶ {shlex.join(cmd)}")
-    subprocess.run(cmd, input=body, text=True, check=True)
+    """Создаёт PR через gh, передавая тело через временный файл (не занимая stdin)."""
+    fd, tmp_name = tempfile.mkstemp(prefix="pitstop-pr-body-", suffix=".md")
+    body_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        cmd = [
+            "gh",
+            "pr",
+            "create",
+            "--base",
+            base_branch,
+            "--title",
+            title,
+            "--body-file",
+            str(body_path),
+        ]
+        print(f"\n▶ {shlex.join(cmd)}")
+        subprocess.run(cmd, check=True)
+    finally:
+        body_path.unlink(missing_ok=True)
 
 
 def create_pr(
