@@ -5,9 +5,24 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+
+from pitstop.pr import (
+    DEFAULT_PR_LANG,
+    PR_LANGS,
+    PRE_PR_STAGES,
+    PipelineReport,
+    StageRecord,
+    draft_pr,
+    edit_draft_in_editor,
+    extract_command_summary,
+    format_pr_preview,
+    get_pr_git_context,
+    resolve_pr_lang,
+)
 
 LINT_CHECK_CMD = "ruff check ."
 LINT_FIX_CMD = "ruff check --fix ."
@@ -74,6 +89,7 @@ def parse_agy_stream(raw_stdout: str) -> str:
     """Собирает итоговый текст ответа из NDJSON-потока agy (--output-format stream-json)."""
     chunks: list[str] = []
     fallback = ""
+    structured_output = ""
     for line in raw_stdout.splitlines():
         line = line.strip()
         if not line:
@@ -94,12 +110,15 @@ def parse_agy_stream(raw_stdout: str) -> str:
         elif event == "result":
             result = obj.get("result")
             if isinstance(result, dict):
+                structured = result.get("structured_output")
+                if isinstance(structured, dict):
+                    structured_output = json.dumps(structured, ensure_ascii=False)
                 for key in ("response", "text"):
                     val = result.get(key)
                     if isinstance(val, str) and val:
                         fallback = val
                         break
-    return "".join(chunks) or fallback
+    return structured_output or "".join(chunks) or fallback
 
 
 def detect_agent() -> str:
@@ -122,7 +141,24 @@ def resolve_agent(requested: str | None) -> str:
     return agent
 
 
-def _run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) -> str:
+def resolve_optional_agent(requested: str | None) -> str | None:
+    """Пробует определить AI-агент, возвращая None при автоопределении без агента в PATH."""
+    explicit = requested or os.environ.get("PITSTOP_AGENT")
+    if explicit:
+        return resolve_agent(explicit)
+    try:
+        return resolve_agent(None)
+    except SystemExit:
+        return None
+
+
+def _run_agy(
+    prompt: str,
+    *,
+    allow_edits: bool = False,
+    capture: bool = False,
+    json_schema: dict[str, object] | None = None,
+) -> str:
     """Запускает agy, передавая промпт через stdin в формате stream-json."""
     cmd = [
         "agy",
@@ -136,6 +172,8 @@ def _run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) -
         "--print-timeout",
         AGY_PRINT_TIMEOUT,
     ]
+    if json_schema is not None:
+        cmd.extend(["--json-schema", json.dumps(json_schema, ensure_ascii=False)])
 
     payload = (
         json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False)
@@ -166,40 +204,59 @@ def _run_agy(prompt: str, *, allow_edits: bool = False, capture: bool = False) -
     return ""
 
 
-def _run_codex(prompt: str, *, allow_edits: bool = False, capture: bool = False) -> str:
+def _run_codex(
+    prompt: str,
+    *,
+    allow_edits: bool = False,
+    capture: bool = False,
+    json_schema: dict[str, object] | None = None,
+) -> str:
     """Запускает codex exec, передавая промпт обычным текстом через stdin ('-')."""
     cmd = (
-        ["codex", "exec", "--full-auto", "-"]
+        ["codex", "exec", "--full-auto"]
         if allow_edits
-        else ["codex", "exec", "-s", "read-only", "-"]
+        else ["codex", "exec", "-s", "read-only"]
     )
-    if capture:
-        res = subprocess.run(
+    schema_path: Path | None = None
+    try:
+        if json_schema is not None:
+            fd, tmp_name = tempfile.mkstemp(prefix="pitstop-schema-", suffix=".json")
+            schema_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(json_schema, fh, ensure_ascii=False)
+            cmd.extend(["--output-schema", str(schema_path)])
+        cmd.append("-")
+
+        if capture:
+            res = subprocess.run(
+                cmd,
+                input=prompt,
+                text=True,
+                errors="replace",
+                capture_output=True,
+                timeout=AGENT_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if res.returncode != 0:
+                if res.stdout:
+                    print(res.stdout, end="")
+                if res.stderr:
+                    print(res.stderr, end="", file=sys.stderr)
+                raise subprocess.CalledProcessError(res.returncode, cmd)
+            return res.stdout
+
+        subprocess.run(
             cmd,
             input=prompt,
             text=True,
             errors="replace",
-            capture_output=True,
             timeout=AGENT_TIMEOUT_SECONDS,
-            check=False,
+            check=True,
         )
-        if res.returncode != 0:
-            if res.stdout:
-                print(res.stdout, end="")
-            if res.stderr:
-                print(res.stderr, end="", file=sys.stderr)
-            raise subprocess.CalledProcessError(res.returncode, cmd)
-        return res.stdout
-
-    subprocess.run(
-        cmd,
-        input=prompt,
-        text=True,
-        errors="replace",
-        timeout=AGENT_TIMEOUT_SECONDS,
-        check=True,
-    )
-    return ""
+        return ""
+    finally:
+        if schema_path is not None:
+            schema_path.unlink(missing_ok=True)
 
 
 def run_agent(
@@ -208,13 +265,24 @@ def run_agent(
     agent: str = "agy",
     allow_edits: bool = False,
     capture: bool = False,
+    json_schema: dict[str, object] | None = None,
 ) -> str:
     """Запускает выбранный AI-агент, передавая промпт через stdin."""
     try:
         if agent == "agy":
-            return _run_agy(prompt, allow_edits=allow_edits, capture=capture)
+            return _run_agy(
+                prompt,
+                allow_edits=allow_edits,
+                capture=capture,
+                json_schema=json_schema,
+            )
         if agent == "codex":
-            return _run_codex(prompt, allow_edits=allow_edits, capture=capture)
+            return _run_codex(
+                prompt,
+                allow_edits=allow_edits,
+                capture=capture,
+                json_schema=json_schema,
+            )
     except subprocess.TimeoutExpired:
         sys.exit(
             f"\n❌ Агент '{agent}' не ответил за {AGENT_TIMEOUT_SECONDS} сек (таймаут)."
@@ -222,13 +290,15 @@ def run_agent(
     raise ValueError(f"Unsupported agent: {agent}")
 
 
-def run_with_fix(cmd: str, max_attempts: int = 2, agent: str = "agy") -> None:
+def run_with_fix(
+    cmd: str, max_attempts: int = 2, agent: str = "agy"
+) -> tuple[int, str]:
     """Запускает команду и при ошибке просит AI-агента исправить код, затем повторяет."""
     returncode, output = run_capture(cmd)
 
     for attempt in range(1, max_attempts + 1):
         if returncode == 0:
-            return
+            return attempt - 1, output
         print(f"\n🔧 Попытка автоисправления {attempt}/{max_attempts} через {agent}...")
         truncated = truncate_text(output, keep_tail=True)
         fix_prompt = (
@@ -246,6 +316,35 @@ def run_with_fix(cmd: str, max_attempts: int = 2, agent: str = "agy") -> None:
         sys.exit(
             f"\n❌ Команда '{cmd}' не прошла после {max_attempts} попыток автоисправления."
         )
+    return max_attempts, output
+
+
+def _run_checked_stage(
+    name: str,
+    cmd: str,
+    max_fix_attempts: int,
+    agent: str,
+    report: PipelineReport | None = None,
+) -> None:
+    """Запускает проверку через run_with_fix и фиксирует результат в PipelineReport."""
+    res = run_with_fix(cmd, max_fix_attempts, agent)
+    if report is None:
+        return
+    if isinstance(res, tuple) and len(res) == 2:
+        attempts, output = res
+    else:
+        attempts, output = 0, ""
+    prev = report.get(name)
+    total_attempts = (prev.fix_attempts if prev is not None else 0) + attempts
+    report.record(
+        StageRecord(
+            name=name,
+            status="passed",
+            command=cmd,
+            fix_attempts=total_attempts,
+            summary=extract_command_summary(cmd, output),
+        )
+    )
 
 
 def get_base_branch() -> str:
@@ -373,16 +472,26 @@ def ai_review(
     max_fix_attempts: int = 2,
     base_branch: str = "main",
     agent: str = "agy",
+    report: PipelineReport | None = None,
 ) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
     review_prompt = (
         "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
     )
+    fix_rounds = 0
 
     while True:
         diff = get_diff(base_branch)
         if not diff.strip():
             print(f"Нет изменений относительно origin/{base_branch}.")
+            if report is not None:
+                report.record(
+                    StageRecord(
+                        name="review",
+                        status="skipped",
+                        summary=f"no changes vs origin/{base_branch}",
+                    )
+                )
             return
 
         truncated_diff = truncate_text(diff)
@@ -415,9 +524,19 @@ def ai_review(
             sys.exit("\nОстановлено пользователем на стадии review.")
 
         if answer == "y":
+            if report is not None:
+                report.record(
+                    StageRecord(
+                        name="review",
+                        status="passed",
+                        fix_attempts=fix_rounds,
+                        summary="AI review approved",
+                    )
+                )
             return
 
         if answer == "f" and max_fix_attempts > 0:
+            fix_rounds += 1
             fix_prompt = (
                 "По результатам код-ревью ниже исправь только реальные баги и риски "
                 "минимальными правками в файлах проекта. "
@@ -425,8 +544,14 @@ def ai_review(
                 f"{review}"
             )
             run_agent(fix_prompt, agent=agent, allow_edits=True)
-            run_with_fix(get_lint_cmd(max_fix_attempts), max_fix_attempts, agent)
-            run_with_fix(TEST_CMD, max_fix_attempts, agent)
+            _run_checked_stage(
+                "lint",
+                get_lint_cmd(max_fix_attempts),
+                max_fix_attempts,
+                agent,
+                report,
+            )
+            _run_checked_stage("test", TEST_CMD, max_fix_attempts, agent, report)
             continue
 
         sys.exit("Остановлено пользователем на стадии review.")
@@ -443,48 +568,201 @@ def push_branch(base_branch: str = "main") -> None:
     run(["git", "push", "--force-with-lease", "-u", "origin", "HEAD"])
 
 
-def create_pr() -> None:
-    """Создаёт PR через gh, либо пропускает стадию, если gh нет или PR уже открыт."""
-    if not shutil.which("gh"):
-        print(
-            "\n⏭ Пропуск стадии pr: утилита 'gh' не найдена "
-            "(открой PR по ссылке из вывода git push выше или установи gh)."
-        )
-        return
+def run_gh_pr_create(base_branch: str, title: str, body: str) -> None:
+    """Создаёт PR через gh, передавая тело через временный файл (не занимая stdin)."""
+    fd, tmp_name = tempfile.mkstemp(prefix="pitstop-pr-body-", suffix=".md")
+    body_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        cmd = [
+            "gh",
+            "pr",
+            "create",
+            "--base",
+            base_branch,
+            "--title",
+            title,
+            "--body-file",
+            str(body_path),
+        ]
+        print(f"\n▶ {shlex.join(cmd)}")
+        subprocess.run(cmd, check=True)
+    finally:
+        body_path.unlink(missing_ok=True)
 
-    view = subprocess.run(
-        ["gh", "pr", "view", "--json", "url,state"],
-        text=True,
-        errors="replace",
-        capture_output=True,
-        check=False,
-    )
-    if view.returncode == 0:
-        try:
-            pr_info = json.loads(view.stdout)
-        except json.JSONDecodeError:
-            pr_info = None
-        if isinstance(pr_info, dict) and pr_info.get("state") == "OPEN":
-            url = pr_info.get("url")
-            print(f"\nℹ️ PR уже открыт: {url}" if url else "\nℹ️ PR уже открыт.")
+
+def create_pr(
+    base_branch: str = "main",
+    agent: str | None = "agy",
+    report: PipelineReport | None = None,
+    *,
+    pr_lang: str = DEFAULT_PR_LANG,
+    preview_only: bool = False,
+) -> None:
+    """Генерирует структурированный PR, показывает превью и создаёт PR через gh."""
+    if not preview_only:
+        if not shutil.which("gh"):
+            print(
+                "\n⏭ Пропуск стадии pr: утилита 'gh' не найдена "
+                "(открой PR по ссылке из вывода git push выше или установи gh)."
+            )
             return
 
-    run(["gh", "pr", "create", "--fill"])
+        view = subprocess.run(
+            ["gh", "pr", "view", "--json", "url,state"],
+            text=True,
+            errors="replace",
+            capture_output=True,
+            check=False,
+        )
+        if view.returncode == 0:
+            try:
+                pr_info = json.loads(view.stdout)
+            except json.JSONDecodeError:
+                pr_info = None
+            if isinstance(pr_info, dict) and pr_info.get("state") == "OPEN":
+                url = pr_info.get("url")
+                print(f"\nℹ️ PR уже открыт: {url}" if url else "\nℹ️ PR уже открыт.")
+                return
+
+    if has_uncommitted_changes():
+        print(
+            "\n⚠️ Есть незакоммиченные правки — они не учтены в описании PR "
+            "(берутся только коммиты до HEAD)."
+        )
+
+    git_ctx = get_pr_git_context(base_branch, DIFF_EXCLUDES)
+    if report is None:
+        report = PipelineReport(
+            base_branch=base_branch,
+            agent=agent or "",
+            started_from="pr",
+        )
+    if not report.head_branch:
+        report.head_branch = git_ctx.get("head_branch", "")
+    if not report.head_sha:
+        report.head_sha = git_ctx.get("head_sha", "")
+
+    if not git_ctx.get("diff", "").strip() and not git_ctx.get("commits", "").strip():
+        print(f"\n⏭ Пропуск стадии pr: нет изменений относительно origin/{base_branch}.")
+        return
+
+    if agent:
+        print(f"\n📝 Генерирую описание PR ({pr_lang}) через {agent}...")
+    else:
+        print(f"\n📝 Генерирую описание PR ({pr_lang})...")
+    draft = draft_pr(
+        report,
+        agent=agent,
+        lang=pr_lang,
+        run_agent_fn=run_agent,
+        git_ctx=git_ctx,
+        truncate_fn=truncate_text,
+    )
+    if draft.used_fallback:
+        if draft.fallback_reason:
+            print(
+                f"\n⚠️ Использован детерминированный черновик PR "
+                f"(причина: {draft.fallback_reason})."
+            )
+        else:
+            print("\n⚠️ Использован детерминированный черновик PR.")
+    print(format_pr_preview(draft))
+
+    if preview_only:
+        print("\nℹ️ Режим --pr-preview: PR не отправлен на GitHub.")
+        return
+
+    while True:
+        try:
+            answer = (
+                input(
+                    "\nСоздать PR? [y — создать / e — редактировать / f — gh --fill / N — отмена]: "
+                )
+                .strip()
+                .lower()
+            )
+        except EOFError:
+            sys.exit(
+                "\nОстановлено на стадии pr: нет интерактивного ввода. "
+                "Запусти в обычном терминале."
+            )
+        except KeyboardInterrupt:
+            sys.exit("\nСоздание PR отменено пользователем.")
+
+        if answer == "y":
+            run_gh_pr_create(base_branch, draft.title, draft.body)
+            return
+        if answer == "e":
+            draft = edit_draft_in_editor(draft)
+            print(format_pr_preview(draft))
+            continue
+        if answer == "f":
+            run(["gh", "pr", "create", "--base", base_branch, "--fill"])
+            return
+
+        sys.exit("Создание PR отменено пользователем.")
+
+
+def _run_rebase_stage(base_branch: str, report: PipelineReport | None) -> None:
+    """Выполняет стадию rebase и при наличии report фиксирует факт её прохождения."""
+    rebase_branch(base_branch)
+    if report is not None:
+        report.record(
+            StageRecord(
+                name="rebase",
+                status="passed",
+                command=f"git rebase origin/{base_branch}",
+            )
+        )
 
 
 def build_stages(
     max_fix_attempts: int,
     base_branch: str = "main",
-    agent: str = "agy",
+    agent: str | None = "agy",
+    report: PipelineReport | None = None,
+    *,
+    pr_lang: str = DEFAULT_PR_LANG,
+    pr_preview: bool = False,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
+    active_agent = agent or "agy"
     return [
-        ("rebase", lambda: rebase_branch(base_branch)),
-        ("lint", lambda: run_with_fix(get_lint_cmd(max_fix_attempts), max_fix_attempts, agent)),
-        ("test", lambda: run_with_fix(TEST_CMD, max_fix_attempts, agent)),
-        ("review", lambda: ai_review(max_fix_attempts, base_branch, agent)),
+        ("rebase", lambda: _run_rebase_stage(base_branch, report)),
+        (
+            "lint",
+            lambda: _run_checked_stage(
+                "lint",
+                get_lint_cmd(max_fix_attempts),
+                max_fix_attempts,
+                active_agent,
+                report,
+            ),
+        ),
+        (
+            "test",
+            lambda: _run_checked_stage(
+                "test",
+                TEST_CMD,
+                max_fix_attempts,
+                active_agent,
+                report,
+            ),
+        ),
+        ("review", lambda: ai_review(max_fix_attempts, base_branch, active_agent, report=report)),
         ("push", lambda: push_branch(base_branch)),
-        ("pr", create_pr),
+        (
+            "pr",
+            lambda: create_pr(
+                base_branch,
+                agent,
+                report,
+                pr_lang=pr_lang,
+                preview_only=pr_preview,
+            ),
+        ),
     ]
 
 
@@ -541,6 +819,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="AI-агент: agy или codex (по умолчанию автоопределение)",
     )
+    run_parser.add_argument(
+        "--pr-lang",
+        choices=PR_LANGS,
+        default=None,
+        help="Язык описания PR: en или ru (по умолчанию en, либо PITSTOP_PR_LANG)",
+    )
+    run_parser.add_argument(
+        "--pr-preview",
+        action="store_true",
+        help="Сгенерировать и показать черновик PR без push и без отправки на GitHub",
+    )
     return parser
 
 
@@ -558,18 +847,52 @@ def main() -> None:
     os.chdir(get_repo_root())
     ensure_no_rebase_in_progress()
     base_branch = get_base_branch()
-    ensure_feature_branch(base_branch)
+    branch = ensure_feature_branch(base_branch)
 
     max_fix = 0 if args.no_fix else max(0, args.max_fix)
-    agent = "agy" if args.start_from in ("push", "pr") else resolve_agent(args.agent)
+    pr_lang = resolve_pr_lang(args.pr_lang)
+    if args.start_from in ("push", "pr"):
+        agent = (
+            None
+            if args.local and not args.pr_preview
+            else resolve_optional_agent(args.agent)
+        )
+    else:
+        agent = resolve_agent(args.agent)
+
+    report = PipelineReport(
+        base_branch=base_branch,
+        head_branch=branch,
+        agent=agent or "",
+        started_from=args.start_from,
+    )
 
     started = False
-    for name, fn in build_stages(max_fix, base_branch, agent):
+    for name, fn in build_stages(
+        max_fix,
+        base_branch,
+        agent,
+        report,
+        pr_lang=pr_lang,
+        pr_preview=args.pr_preview,
+    ):
         if name == args.start_from:
             started = True
         if not started:
+            if name in PRE_PR_STAGES:
+                report.record(
+                    StageRecord(
+                        name=name,
+                        status="not_run",
+                        summary=f"started from {args.start_from}",
+                    )
+                )
             continue
-        if args.local and name in ("push", "pr"):
+        if name == "push" and (args.local or args.pr_preview):
+            reason = "--pr-preview" if args.pr_preview else "--local"
+            print(f"\n⏭ Пропуск стадии {name} ({reason})")
+            continue
+        if name == "pr" and args.local and not args.pr_preview:
             print(f"\n⏭ Пропуск стадии {name} (--local)")
             continue
         print(f"\n=== Стадия: {name} ===")
@@ -582,7 +905,7 @@ def main() -> None:
             )
 
     print("\n✅ Все стадии пройдены.")
-    if args.local and has_uncommitted_changes():
+    if (args.local or args.pr_preview) and has_uncommitted_changes():
         print("\n💡 Есть незакоммиченные автоправки — проверь их через 'git diff' и закоммить.")
 
 

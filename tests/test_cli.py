@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pitstop import cli
+from pitstop import cli, pr
 
 
 def test_run_with_fix_passes_without_calling_ai(monkeypatch):
@@ -86,13 +86,20 @@ def test_ai_review_fix_then_continue(monkeypatch):
     )
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
 
-    cli.ai_review(max_fix_attempts=2)
+    report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(max_fix_attempts=2, agent="agy", report=report)
 
     assert len(agy_calls) == 3
     assert agy_calls[0][2] is False and agy_calls[0][3] is True
     assert agy_calls[1][2] is True and "Bug found in x.py" in agy_calls[1][0]
     assert agy_calls[2][2] is False and agy_calls[2][3] is True
     assert fix_cmds == [cli.LINT_FIX_CMD, cli.TEST_CMD]
+    review_rec = report.get("review")
+    assert review_rec is not None
+    assert review_rec.status == "passed"
+    assert review_rec.fix_attempts == 1
+    assert review_rec.summary == "AI review approved"
+    assert "agy" not in review_rec.summary
 
 
 def test_push_branch_blocks_when_dirty(monkeypatch):
@@ -201,6 +208,105 @@ def test_run_agent_codex_uses_plain_stdin(monkeypatch):
     assert recorded[1][0] == ["codex", "exec", "--full-auto", "-"]
     assert recorded[1][1]["input"] == "fix bug"
     assert recorded[1][1]["timeout"] == cli.AGENT_TIMEOUT_SECONDS
+
+
+def test_run_agent_passes_json_schema_and_cleans_temp_file(monkeypatch):
+    agy_cmds = []
+    structured_out = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "title": "feat: structured",
+                    "summary": "- Sum",
+                    "risks": "",
+                },
+            },
+        }
+    )
+
+    def fake_agy_run(cmd, **kwargs):
+        agy_cmds.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=structured_out, stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_agy_run)
+
+    out = cli.run_agent(
+        "draft pr",
+        agent="agy",
+        allow_edits=False,
+        capture=True,
+        json_schema=pr.PR_RESPONSE_SCHEMA,
+    )
+    assert json.loads(out)["title"] == "feat: structured"
+    assert "--json-schema" in agy_cmds[0]
+    schema_idx = agy_cmds[0].index("--json-schema")
+    assert json.loads(agy_cmds[0][schema_idx + 1]) == pr.PR_RESPONSE_SCHEMA
+
+    codex_records = []
+
+    def fake_codex_run(cmd, **kwargs):
+        schema_arg_idx = cmd.index("--output-schema")
+        schema_file = Path(cmd[schema_arg_idx + 1])
+        assert schema_file.exists()
+        assert json.loads(schema_file.read_text(encoding="utf-8")) == pr.PR_RESPONSE_SCHEMA
+        codex_records.append((cmd, schema_file))
+        if len(codex_records) == 2:
+            return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+        return SimpleNamespace(returncode=0, stdout='{"title":"t","summary":"s","risks":""}', stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_codex_run)
+
+    codex_out = cli.run_agent(
+        "draft pr",
+        agent="codex",
+        allow_edits=False,
+        capture=True,
+        json_schema=pr.PR_RESPONSE_SCHEMA,
+    )
+    assert json.loads(codex_out)["title"] == "t"
+    assert codex_records[0][0][-1] == "-"
+    assert not codex_records[0][1].exists()
+
+    with pytest.raises(subprocess.CalledProcessError):
+        cli.run_agent(
+            "draft pr",
+            agent="codex",
+            allow_edits=False,
+            capture=True,
+            json_schema=pr.PR_RESPONSE_SCHEMA,
+        )
+    assert not codex_records[1][1].exists()
+
+
+def test_parse_agy_stream_prefers_structured_output_over_text():
+    stream = "\n".join(
+        [
+            json.dumps({"event": "step_update", "step_update": {"text_delta": "Проверяю diff..."}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": "Проверяю diff...",
+                        "structured_output": {
+                            "title": "feat(pr): add preview",
+                            "summary": "- Added --pr-preview",
+                            "risks": "",
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+
+    parsed = json.loads(cli.parse_agy_stream(stream))
+    assert parsed == {
+        "title": "feat(pr): add preview",
+        "summary": "- Added --pr-preview",
+        "risks": "",
+    }
 
 
 def test_truncate_text_head_and_tail():
@@ -379,9 +485,35 @@ def test_create_pr_skips_when_open_pr_exists(monkeypatch, capsys):
 
 
 def test_create_pr_creates_when_missing_or_closed(monkeypatch):
-    run_calls = []
+    gh_creates = []
+    answers = iter(["y", "y"])
+
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
-    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: improve pr",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: improve pr", "summary": "- Updated x.py", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda base_branch, title, body: gh_creates.append((base_branch, title, body)),
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
 
     monkeypatch.setattr(
         cli.subprocess,
@@ -400,10 +532,387 @@ def test_create_pr_creates_when_missing_or_closed(monkeypatch):
     )
     cli.create_pr()
 
+    assert len(gh_creates) == 2
+    assert gh_creates[0][0] == "main"
+    assert gh_creates[0][1] == "feat: improve pr"
+    assert "## Summary" in gh_creates[0][2]
+    assert "## Verification" in gh_creates[0][2]
+
+
+def test_run_gh_pr_create_uses_temp_body_file_and_cleans_up(monkeypatch):
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        body_file = Path(cmd[cmd.index("--body-file") + 1])
+        assert body_file.exists()
+        assert body_file.read_text(encoding="utf-8") == "## Summary\n\nBody text"
+        assert "input" not in kwargs
+        recorded.append((cmd, body_file))
+        if len(recorded) == 2:
+            raise subprocess.CalledProcessError(1, cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    cli.run_gh_pr_create("main", "feat: temp file", "## Summary\n\nBody text")
+    assert recorded[0][0][:6] == ["gh", "pr", "create", "--base", "main", "--title"]
+    assert recorded[0][0][6] == "feat: temp file"
+    assert not recorded[0][1].exists()
+
+    with pytest.raises(subprocess.CalledProcessError):
+        cli.run_gh_pr_create("main", "feat: temp file", "## Summary\n\nBody text")
+    assert not recorded[1][1].exists()
+
+
+def test_create_pr_fallback_fill_option(monkeypatch):
+    run_calls = []
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: x",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(cli, "run_agent", lambda prompt, **kwargs: "not json")
+    monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
+    monkeypatch.setattr("builtins.input", lambda _: "f")
+
+    cli.create_pr()
+    cli.create_pr(base_branch="master")
+
     assert run_calls == [
-        ["gh", "pr", "create", "--fill"],
-        ["gh", "pr", "create", "--fill"],
+        ["gh", "pr", "create", "--base", "main", "--fill"],
+        ["gh", "pr", "create", "--base", "master", "--fill"],
     ]
+
+
+def test_run_checked_stage_accumulates_fix_attempts(monkeypatch):
+    outcomes = iter([(1, "All checks passed!"), (0, "All checks passed!"), (2, "All checks passed!")])
+    monkeypatch.setattr(cli, "run_with_fix", lambda cmd, max_attempts, agent: next(outcomes))
+    report = pr.PipelineReport(base_branch="main")
+
+    cli._run_checked_stage("lint", cli.LINT_FIX_CMD, 2, "agy", report)
+    assert report.get("lint").fix_attempts == 1
+
+    cli._run_checked_stage("lint", cli.LINT_FIX_CMD, 2, "agy", report)
+    assert report.get("lint").fix_attempts == 1
+
+    cli._run_checked_stage("lint", cli.LINT_FIX_CMD, 2, "agy", report)
+    assert report.get("lint").fix_attempts == 3
+
+
+def test_create_pr_edit_then_create(monkeypatch):
+    gh_creates = []
+    answers = iter(["e", "y"])
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: x",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: initial", "summary": "- Old summary", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "edit_draft_in_editor",
+        lambda draft: pr.PRDraft(title="feat: edited", body="## Summary\n\nEdited body"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda base_branch, title, body: gh_creates.append((base_branch, title, body)),
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    cli.create_pr()
+
+    assert gh_creates == [("main", "feat: edited", "## Summary\n\nEdited body")]
+
+
+@pytest.mark.parametrize(
+    "user_action",
+    [
+        lambda _: "n",
+        lambda _: (_ for _ in ()).throw(EOFError()),
+        lambda _: (_ for _ in ()).throw(KeyboardInterrupt()),
+    ],
+)
+def test_create_pr_cancels_cleanly(monkeypatch, user_action):
+    gh_creates = []
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/pr",
+            "head_sha": "abc1234",
+            "merge_base": "000111",
+            "commits": "- abc1234 feat: x",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 1",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: x", "summary": "- Sum", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda *args, **kwargs: gh_creates.append(args),
+    )
+    monkeypatch.setattr("builtins.input", user_action)
+
+    with pytest.raises(SystemExit):
+        cli.create_pr()
+
+    assert gh_creates == []
+
+
+def test_create_pr_preview_only_skips_gh_and_input(monkeypatch, capsys):
+    gh_creates = []
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/preview",
+            "head_sha": "def5678",
+            "merge_base": "000111",
+            "commits": "- def5678 feat: preview",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 2",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: preview", "summary": "- Added preview", "risks": ""}
+        ),
+    )
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda _: pytest.fail("input() must not be called in preview_only mode"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_gh_pr_create",
+        lambda *args, **kwargs: gh_creates.append(args),
+    )
+
+    cli.create_pr(preview_only=True)
+
+    out = capsys.readouterr().out
+    assert "Title: feat: preview" in out
+    assert "--pr-preview" in out
+    assert gh_creates == []
+
+
+@pytest.mark.parametrize("dirty", [True, False])
+def test_create_pr_warns_on_uncommitted_changes(monkeypatch, capsys, dirty):
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: dirty)
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/preview",
+            "head_sha": "def5678",
+            "merge_base": "000111",
+            "commits": "- def5678 feat: preview",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 2",
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: json.dumps(
+            {"title": "feat: preview", "summary": "- Added preview", "risks": ""}
+        ),
+    )
+
+    cli.create_pr(preview_only=True)
+
+    out = capsys.readouterr().out
+    if dirty:
+        assert "незакоммиченные правки" in out
+    else:
+        assert "незакоммиченные правки" not in out
+
+
+def test_create_pr_falls_back_with_reason_on_agent_timeout(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(
+        cli,
+        "get_pr_git_context",
+        lambda base_branch, excludes: {
+            "head_branch": "feat/preview",
+            "head_sha": "def5678",
+            "merge_base": "000111",
+            "commits": "- def5678 feat: timeout fallback",
+            "diff_stat": " 1 file changed",
+            "diff": "diff --git a/x.py b/x.py\n+x = 2",
+        },
+    )
+
+    def raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["agy"], 330)
+
+    monkeypatch.setattr(cli.subprocess, "run", raise_timeout)
+
+    cli.create_pr(agent="agy", preview_only=True)
+
+    out = capsys.readouterr().out
+    assert "причина: Агент 'agy' не ответил за 330 сек (таймаут)." in out
+    assert "Title: feat: timeout fallback" in out
+
+
+def test_main_from_pr_with_preview_resolves_agent_and_skips_push(monkeypatch):
+    resolved_agents = []
+    executed_stages = []
+    captured_reports = []
+
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "pr", "--pr-preview", "--pr-lang", "ru"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(
+        cli,
+        "resolve_agent",
+        lambda requested: resolved_agents.append(requested) or "codex",
+    )
+
+    def fake_create_pr(base_branch="main", agent="agy", report=None, *, pr_lang="en", preview_only=False):
+        executed_stages.append(("pr", base_branch, agent, pr_lang, preview_only))
+        captured_reports.append(report)
+
+    monkeypatch.setattr(cli, "create_pr", fake_create_pr)
+    monkeypatch.setattr(
+        cli,
+        "push_branch",
+        lambda *args, **kwargs: pytest.fail("push_branch should be skipped with --pr-preview"),
+    )
+
+    cli.main()
+
+    assert resolved_agents == [None]
+    assert executed_stages == [("pr", "main", "codex", "ru", True)]
+    report = captured_reports[0]
+    assert [s.name for s in report.stages] == ["rebase", "lint", "test", "review"]
+    assert all(s.status == "not_run" for s in report.stages)
+
+
+def test_main_from_push_runs_without_agent_in_path(monkeypatch):
+    pushed = []
+    pr_calls = []
+
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "push"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli, "push_branch", lambda base_branch: pushed.append(base_branch))
+    monkeypatch.setattr(
+        cli,
+        "create_pr",
+        lambda base_branch="main", agent="agy", report=None, *, pr_lang="en", preview_only=False: pr_calls.append(
+            (base_branch, agent, pr_lang, preview_only)
+        ),
+    )
+
+    cli.main()
+
+    assert pushed == ["main"]
+    assert pr_calls == [("main", None, "en", False)]
+
+
+def test_main_from_push_fails_when_explicit_agent_missing(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "push", "--agent", "codex"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli,
+        "push_branch",
+        lambda base_branch: pytest.fail("push_branch should not run with missing explicit --agent"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert "codex" in str(exc_info.value)
+
+
+def test_main_from_push_fails_when_env_agent_invalid(monkeypatch):
+    monkeypatch.setenv("PITSTOP_AGENT", "codeex")
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "push"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: Path("."))
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}" if name == "agy" else None)
+    monkeypatch.setattr(
+        cli,
+        "push_branch",
+        lambda base_branch: pytest.fail("push_branch should not run with invalid PITSTOP_AGENT"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert "codeex" in str(exc_info.value)
 
 
 def test_ai_review_no_fix_hides_and_rejects_f(monkeypatch):
@@ -565,7 +1074,20 @@ def test_cli_version_flag(monkeypatch, capsys):
 def test_build_parser_run_subcommand_flags():
     parser = cli.build_parser()
     args = parser.parse_args(
-        ["run", "--from", "review", "--local", "--no-fix", "--max-fix", "1", "--agent", "codex"]
+        [
+            "run",
+            "--from",
+            "review",
+            "--local",
+            "--no-fix",
+            "--max-fix",
+            "1",
+            "--agent",
+            "codex",
+            "--pr-lang",
+            "ru",
+            "--pr-preview",
+        ]
     )
     assert args.command == "run"
     assert args.start_from == "review"
@@ -573,3 +1095,5 @@ def test_build_parser_run_subcommand_flags():
     assert args.no_fix is True
     assert args.max_fix == 1
     assert args.agent == "codex"
+    assert args.pr_lang == "ru"
+    assert args.pr_preview is True
