@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,18 +15,30 @@ PR_LANGS = ("en", "ru")
 DEFAULT_PR_LANG = "en"
 MAX_DIFF_CHARS_FOR_PR = 60_000
 MAX_COMMITS_FOR_PR = 50
-FORGED_HEADING_PREFIXES = (
-    "verification",
-    "pipeline",
-    "testing",
-    "test results",
-    "checks",
-    "проверка",
-    "пайплайн",
-    "тестирование",
+FORGED_HEADINGS = frozenset(
+    {
+        "verification",
+        "pipeline",
+        "testing",
+        "test results",
+        "checks",
+        "проверка",
+        "пайплайн",
+        "тестирование",
+    }
 )
 PRE_PR_STAGES = ("rebase", "lint", "test", "review")
 _TRIVIAL_RISKS = frozenset({"none", "n/a", "na", "-", "нет", "отсутствуют", "no risks"})
+PR_RESPONSE_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "risks": {"type": "string"},
+    },
+    "required": ["title", "summary", "risks"],
+    "additionalProperties": False,
+}
 
 
 @dataclass
@@ -74,6 +86,7 @@ class PRDraft:
     title: str
     body: str
     used_fallback: bool = False
+    fallback_reason: str = ""
 
 
 def resolve_pr_lang(requested: str | None) -> str:
@@ -146,12 +159,12 @@ def get_pr_git_context(
         errors="replace",
     ).strip()
     diff_stat = subprocess.check_output(
-        ["git", "diff", "--stat", merge_base, "--", ".", *diff_excludes],
+        ["git", "diff", "--stat", f"{merge_base}..HEAD", "--", ".", *diff_excludes],
         text=True,
         errors="replace",
     ).strip()
     diff = subprocess.check_output(
-        ["git", "diff", merge_base, "--", ".", *diff_excludes],
+        ["git", "diff", f"{merge_base}..HEAD", "--", ".", *diff_excludes],
         text=True,
         errors="replace",
     )
@@ -208,71 +221,61 @@ def build_pr_prompt(
     )
 
 
-def _extract_json_dict(raw: str) -> dict[str, object] | None:
-    """Пробует извлечь JSON-объект из сырого текста или markdown-блока."""
+def _iter_json_dicts(raw: str) -> Iterator[dict[str, object]]:
+    """Перебирает все валидные JSON-объекты (dict) в сыром ответе агента."""
     text = raw.strip()
     if not text:
-        return None
+        return
 
-    fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    candidates = [text]
-    if fence_match:
-        candidates.insert(0, fence_match.group(1).strip())
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            yield obj
+            return
+    except json.JSONDecodeError:
+        pass
 
     decoder = json.JSONDecoder()
-    for candidate in candidates:
+    idx = text.find("{")
+    while idx != -1:
         try:
-            obj = json.loads(candidate)
+            obj, _ = decoder.raw_decode(text, idx)
             if isinstance(obj, dict):
-                return obj
+                yield obj
         except json.JSONDecodeError:
             pass
-
-        idx = candidate.find("{")
-        while idx != -1:
-            try:
-                obj, _ = decoder.raw_decode(candidate, idx)
-                if isinstance(obj, dict):
-                    return obj
-            except json.JSONDecodeError:
-                pass
-            idx = candidate.find("{", idx + 1)
-    return None
+        idx = text.find("{", idx + 1)
 
 
 def parse_pr_agent_response(raw: str) -> tuple[str, str, str] | None:
     """Разбирает JSON-ответ AI-агента и возвращает (title, summary, risks) либо None."""
-    obj = _extract_json_dict(raw)
-    if obj is None:
-        return None
+    for obj in _iter_json_dicts(raw):
+        raw_title = obj.get("title")
+        raw_summary = obj.get("summary")
+        raw_risks = obj.get("risks")
 
-    raw_title = obj.get("title")
-    raw_summary = obj.get("summary")
-    raw_risks = obj.get("risks")
+        if not isinstance(raw_title, str) or not isinstance(raw_summary, str):
+            continue
 
-    if not isinstance(raw_title, str) or not isinstance(raw_summary, str):
-        return None
+        title = " ".join(raw_title.splitlines()).strip()
+        title = re.sub(r"\s+", " ", title)
+        if len(title) > 120:
+            title = title[:120].rstrip()
 
-    title = " ".join(raw_title.splitlines()).strip()
-    title = re.sub(r"\s+", " ", title)
-    if len(title) > 120:
-        title = title[:120].rstrip()
+        summary = raw_summary.strip()
+        if not title or not summary:
+            continue
 
-    summary = raw_summary.strip()
-    if not title or not summary:
-        return None
-
-    risks = raw_risks.strip() if isinstance(raw_risks, str) else ""
-    return title, summary, risks
+        risks = raw_risks.strip() if isinstance(raw_risks, str) else ""
+        return title, summary, risks
+    return None
 
 
 def _is_forged_heading(heading_text: str) -> bool:
     """Проверяет, является ли заголовок подделанной агентом секцией верификации."""
     cleaned = re.sub(r"^[^\wа-яА-ЯёЁ]+|[^\wа-яА-ЯёЁ]+$", "", heading_text).strip().lower()
-    for prefix in FORGED_HEADING_PREFIXES:
-        if cleaned == prefix or re.match(rf"^{re.escape(prefix)}\b", cleaned):
-            return True
-    return False
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned in FORGED_HEADINGS
 
 
 def strip_forged_sections(markdown: str) -> str:
@@ -307,7 +310,7 @@ def strip_forged_sections(markdown: str) -> str:
                 text = heading_match.group(2)
                 if skip_level is not None and level <= skip_level:
                     skip_level = None
-                if skip_level is None and level in (2, 3) and _is_forged_heading(text):
+                if skip_level is None and _is_forged_heading(text):
                     skip_level = level
                     continue
 
@@ -438,6 +441,8 @@ def build_fallback_draft(
     diff_stat: str,
     report: PipelineReport,
     lang: str = DEFAULT_PR_LANG,
+    *,
+    reason: str = "",
 ) -> PRDraft:
     """Собирает детерминированный черновик PR, если AI-агент недоступен или ответил некорректно."""
     title = _derive_fallback_title(commits, report, lang)
@@ -454,13 +459,22 @@ def build_fallback_draft(
         )
 
     body = assemble_pr_body("\n\n".join(parts), "", report, lang=lang)
-    return PRDraft(title=title, body=body, used_fallback=True)
+    return PRDraft(title=title, body=body, used_fallback=True, fallback_reason=reason)
+
+
+def _format_system_exit_reason(err: SystemExit, agent: str) -> str:
+    """Извлекает читаемую причину из SystemExit, поднятого внутри run_agent."""
+    if isinstance(err.code, str) and err.code.strip():
+        cleaned = err.code.strip().lstrip("❌").strip()
+        if cleaned:
+            return cleaned
+    return f"агент '{agent}' завершился досрочно"
 
 
 def draft_pr(
     report: PipelineReport,
     *,
-    agent: str,
+    agent: str | None,
     lang: str,
     run_agent_fn: Callable[..., str],
     git_ctx: dict[str, str],
@@ -471,6 +485,15 @@ def draft_pr(
     diff_stat = git_ctx.get("diff_stat", "")
     diff = git_ctx.get("diff", "")
     head_branch = git_ctx.get("head_branch") or report.head_branch
+
+    if not agent:
+        return build_fallback_draft(
+            commits,
+            diff_stat,
+            report,
+            lang=lang,
+            reason="AI-агент не найден в PATH",
+        )
 
     prompt = build_pr_prompt(
         commits=commits,
@@ -483,16 +506,63 @@ def draft_pr(
     )
 
     try:
-        raw = run_agent_fn(prompt, agent=agent, allow_edits=False, capture=True)
-    except (subprocess.CalledProcessError, ValueError):
-        return build_fallback_draft(commits, diff_stat, report, lang=lang)
+        raw = run_agent_fn(
+            prompt,
+            agent=agent,
+            allow_edits=False,
+            capture=True,
+            json_schema=PR_RESPONSE_SCHEMA,
+        )
+    except subprocess.TimeoutExpired:
+        return build_fallback_draft(
+            commits, diff_stat, report, lang=lang, reason=f"таймаут агента '{agent}'"
+        )
+    except SystemExit as err:
+        return build_fallback_draft(
+            commits,
+            diff_stat,
+            report,
+            lang=lang,
+            reason=_format_system_exit_reason(err, agent),
+        )
+    except subprocess.CalledProcessError as err:
+        return build_fallback_draft(
+            commits,
+            diff_stat,
+            report,
+            lang=lang,
+            reason=f"агент '{agent}' завершился с кодом {err.returncode}",
+        )
+    except ValueError as err:
+        return build_fallback_draft(
+            commits,
+            diff_stat,
+            report,
+            lang=lang,
+            reason=str(err) or f"ошибка запуска агента '{agent}'",
+        )
 
     parsed = parse_pr_agent_response(raw)
     if parsed is None:
-        return build_fallback_draft(commits, diff_stat, report, lang=lang)
+        return build_fallback_draft(
+            commits,
+            diff_stat,
+            report,
+            lang=lang,
+            reason="агент вернул невалидный JSON",
+        )
 
     title, summary, risks = parsed
-    body = assemble_pr_body(summary, risks, report, lang=lang)
+    clean_summary = strip_forged_sections(summary)
+    if not clean_summary:
+        return build_fallback_draft(
+            commits,
+            diff_stat,
+            report,
+            lang=lang,
+            reason="summary оказался пустым после очистки служебных секций",
+        )
+    body = assemble_pr_body(clean_summary, risks, report, lang=lang)
     return PRDraft(title=title, body=body, used_fallback=False)
 
 
@@ -505,7 +575,14 @@ def format_pr_preview(draft: PRDraft) -> str:
 def edit_draft_in_editor(draft: PRDraft) -> PRDraft:
     """Открывает черновик PR во внешнем редакторе и возвращает обновлённый PRDraft."""
     editor_raw = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
-    editor_cmd = shlex.split(editor_raw) or ["vi"]
+    try:
+        editor_cmd = shlex.split(editor_raw) or ["vi"]
+    except ValueError:
+        print(
+            f"\n⚠️ Некорректное значение $VISUAL/$EDITOR ({editor_raw!r}) — "
+            "черновик оставлен без изменений."
+        )
+        return draft
 
     content = f"Title: {draft.title}\n\n{draft.body}\n"
     fd, tmp_name = tempfile.mkstemp(prefix="pitstop-pr-", suffix=".md")
@@ -513,10 +590,27 @@ def edit_draft_in_editor(draft: PRDraft) -> PRDraft:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-        subprocess.run([*editor_cmd, str(tmp_path)], check=True)
+        try:
+            subprocess.run([*editor_cmd, str(tmp_path)], check=True)
+        except OSError as err:
+            print(
+                f"\n⚠️ Не удалось запустить редактор '{editor_cmd[0]}': {err} — "
+                "черновик оставлен без изменений."
+            )
+            return draft
+        except subprocess.CalledProcessError as err:
+            print(
+                f"\n⚠️ Редактор завершился с кодом {err.returncode} — "
+                "черновик оставлен без изменений."
+            )
+            return draft
         edited = tmp_path.read_text(encoding="utf-8")
     finally:
         tmp_path.unlink(missing_ok=True)
+
+    if not edited.strip():
+        print("\n⚠️ Файл пуст — правки отменены, черновик оставлен без изменений.")
+        return draft
 
     lines = edited.splitlines()
     title = draft.title
@@ -529,10 +623,18 @@ def edit_draft_in_editor(draft: PRDraft) -> PRDraft:
             candidate = stripped[len("title:") :].strip()
             if candidate:
                 title = candidate
+            body_start = idx + 1
+        elif stripped.startswith("#"):
+            body_start = idx
         else:
             title = stripped
-        body_start = idx + 1
+            body_start = idx + 1
         break
 
     new_body = "\n".join(lines[body_start:]).strip()
-    return PRDraft(title=title, body=new_body, used_fallback=draft.used_fallback)
+    return PRDraft(
+        title=title,
+        body=new_body,
+        used_fallback=draft.used_fallback,
+        fallback_reason=draft.fallback_reason,
+    )

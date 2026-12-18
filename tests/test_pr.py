@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +48,28 @@ def test_parse_pr_agent_response_variants():
     prose = 'Result: {"title": "fix: bug", "summary": "- Fixed it"} thanks!'
     assert pr.parse_pr_agent_response(prose) == ("fix: bug", "- Fixed it", "")
 
+    with_prefix_obj = (
+        'Checked {"mode": "strict"} first.\n'
+        '{"title": "feat: later", "summary": "- Real summary", "risks": ""}'
+    )
+    assert pr.parse_pr_agent_response(with_prefix_obj) == (
+        "feat: later",
+        "- Real summary",
+        "",
+    )
+
+    nested_fence_payload = {
+        "title": "feat(cli): add preview",
+        "summary": "- Run:\n```bash\npitstop run --pr-preview\n```",
+        "risks": "",
+    }
+    fenced_nested = f"```json\n{json.dumps(nested_fence_payload)}\n```"
+    assert pr.parse_pr_agent_response(fenced_nested) == (
+        "feat(cli): add preview",
+        "- Run:\n```bash\npitstop run --pr-preview\n```",
+        "",
+    )
+
     assert pr.parse_pr_agent_response("") is None
     assert pr.parse_pr_agent_response("not json at all") is None
     assert pr.parse_pr_agent_response(json.dumps({"title": "", "summary": "- x"})) is None
@@ -55,12 +78,20 @@ def test_parse_pr_agent_response_variants():
 def test_strip_forged_sections_preserves_code_blocks_and_legit_headings():
     text = (
         "- Real bullet\n\n"
+        "# Verification\n"
+        "Fake top-level table\n\n"
+        "# Overview\n"
+        "Keep overview.\n\n"
         "## Verification\n"
-        "Fake table here\n\n"
-        "### Testing\n"
-        "Fake sub-section\n\n"
+        "Fake section\n\n"
+        "#### Testing\n"
+        "Fake deep sub-section\n\n"
         "## Details\n"
         "Keep this section.\n\n"
+        "### Pipeline report\n"
+        "Keep PipelineReport details.\n\n"
+        "### Testing helpers\n"
+        "Keep testing helper details.\n\n"
         "```markdown\n"
         "## Testing\n"
         "Inside code block must stay!\n"
@@ -70,9 +101,13 @@ def test_strip_forged_sections_preserves_code_blocks_and_legit_headings():
     )
     cleaned = pr.strip_forged_sections(text)
     assert "- Real bullet" in cleaned
-    assert "Fake table here" not in cleaned
-    assert "Fake sub-section" not in cleaned
+    assert "Fake top-level table" not in cleaned
+    assert "Fake section" not in cleaned
+    assert "Fake deep sub-section" not in cleaned
     assert "Fake Russian section" not in cleaned
+    assert "# Overview\nKeep overview." in cleaned
+    assert "### Pipeline report\nKeep PipelineReport details." in cleaned
+    assert "### Testing helpers\nKeep testing helper details." in cleaned
     assert "## Details\nKeep this section." in cleaned
     assert "Inside code block must stay!" in cleaned
 
@@ -139,19 +174,26 @@ def test_draft_pr_happy_path_and_fallback():
         "diff": "diff --git a/src/pitstop/cli.py b/src/pitstop/cli.py\n+x = 1",
     }
 
-    happy = pr.draft_pr(
-        report,
-        agent="codex",
-        lang="ru",
-        run_agent_fn=lambda prompt, **kw: json.dumps(
+    seen_kwargs = []
+
+    def fake_agent(prompt, **kw):
+        seen_kwargs.append(kw)
+        return json.dumps(
             {
                 "title": "feat(cli): добавить предпросмотр PR",
                 "summary": "- Добавлен флаг --pr-preview",
                 "risks": "- Проверить формат вывода",
             }
-        ),
+        )
+
+    happy = pr.draft_pr(
+        report,
+        agent="codex",
+        lang="ru",
+        run_agent_fn=fake_agent,
         git_ctx=git_ctx,
     )
+    assert seen_kwargs[0]["json_schema"] == pr.PR_RESPONSE_SCHEMA
     assert happy.used_fallback is False
     assert happy.title == "feat(cli): добавить предпросмотр PR"
     assert "## Что изменилось" in happy.body
@@ -166,6 +208,7 @@ def test_draft_pr_happy_path_and_fallback():
         git_ctx=git_ctx,
     )
     assert bad_json.used_fallback is True
+    assert bad_json.fallback_reason == "агент вернул невалидный JSON"
     assert bad_json.title == "feat(cli): add preview flag"
     assert "## Summary" in bad_json.body
     assert "## Verification" in bad_json.body
@@ -181,7 +224,62 @@ def test_draft_pr_happy_path_and_fallback():
         git_ctx=git_ctx,
     )
     assert errored.used_fallback is True
+    assert "кодом 1" in errored.fallback_reason
     assert errored.title == "feat(cli): add preview flag"
+
+    def raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["codex"], 330)
+
+    timed_out = pr.draft_pr(
+        report,
+        agent="codex",
+        lang="en",
+        run_agent_fn=raise_timeout,
+        git_ctx=git_ctx,
+    )
+    assert timed_out.used_fallback is True
+    assert "таймаут" in timed_out.fallback_reason
+
+    def raise_system_exit(*args, **kwargs):
+        sys.exit("\n❌ Агент 'agy' не ответил за 330 сек (таймаут).")
+
+    exited = pr.draft_pr(
+        report,
+        agent="agy",
+        lang="en",
+        run_agent_fn=raise_system_exit,
+        git_ctx=git_ctx,
+    )
+    assert exited.used_fallback is True
+    assert exited.fallback_reason == "Агент 'agy' не ответил за 330 сек (таймаут)."
+
+    only_forged = pr.draft_pr(
+        report,
+        agent="codex",
+        lang="en",
+        run_agent_fn=lambda prompt, **kw: json.dumps(
+            {
+                "title": "feat(cli): add preview",
+                "summary": "## Verification\nAll passed",
+                "risks": "",
+            }
+        ),
+        git_ctx=git_ctx,
+    )
+    assert only_forged.used_fallback is True
+    assert "пустым" in only_forged.fallback_reason
+    assert "feat(cli): add preview flag" == only_forged.title
+
+    no_agent = pr.draft_pr(
+        report,
+        agent=None,
+        lang="en",
+        run_agent_fn=lambda *args, **kw: pytest.fail("run_agent_fn must not run when agent is None"),
+        git_ctx=git_ctx,
+    )
+    assert no_agent.used_fallback is True
+    assert no_agent.fallback_reason == "AI-агент не найден в PATH"
+    assert no_agent.title == "feat(cli): add preview flag"
 
 
 def test_edit_draft_in_editor_roundtrip_and_cleanup(monkeypatch, tmp_path):
@@ -205,3 +303,110 @@ def test_edit_draft_in_editor_roundtrip_and_cleanup(monkeypatch, tmp_path):
     assert updated.body == "## Summary\n\nEdited body"
     assert len(created_paths) == 1
     assert not tmp_path.joinpath(created_paths[0]).exists()
+
+
+def test_edit_draft_in_editor_error_and_cancel_variants(monkeypatch, tmp_path):
+    original = pr.PRDraft(
+        title="feat: orig",
+        body="## Summary\n\nOriginal body",
+        used_fallback=True,
+        fallback_reason="timeout",
+    )
+
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.setenv("EDITOR", 'vim "unclosed')
+    assert pr.edit_draft_in_editor(original) == original
+
+    created_paths = []
+
+    def raise_missing(cmd, check=False):
+        created_paths.append(cmd[-1])
+        raise FileNotFoundError("no such editor")
+
+    monkeypatch.setenv("EDITOR", "missing-editor")
+    monkeypatch.setattr(pr.subprocess, "run", raise_missing)
+    assert pr.edit_draft_in_editor(original) == original
+    assert not tmp_path.joinpath(created_paths[-1]).exists()
+
+    def raise_cq(cmd, check=False):
+        created_paths.append(cmd[-1])
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setenv("EDITOR", "vim")
+    monkeypatch.setattr(pr.subprocess, "run", raise_cq)
+    assert pr.edit_draft_in_editor(original) == original
+    assert not tmp_path.joinpath(created_paths[-1]).exists()
+
+    def write_empty(cmd, check=False):
+        with open(cmd[-1], "w", encoding="utf-8") as fh:
+            fh.write("   \n\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pr.subprocess, "run", write_empty)
+    assert pr.edit_draft_in_editor(original) == original
+
+    def delete_title_line(cmd, check=False):
+        with open(cmd[-1], "w", encoding="utf-8") as fh:
+            fh.write("## Summary\n\nKept heading in body\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pr.subprocess, "run", delete_title_line)
+    edited = pr.edit_draft_in_editor(original)
+    assert edited.title == "feat: orig"
+    assert edited.body == "## Summary\n\nKept heading in body"
+    assert edited.used_fallback is True
+    assert edited.fallback_reason == "timeout"
+
+
+def test_get_pr_git_context_uses_committed_head_range(monkeypatch):
+    calls = []
+
+    def fake_check_output(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["git", "branch"]:
+            return "feat/pr\n"
+        if cmd[:2] == ["git", "rev-parse"]:
+            return "abc1234\n"
+        if cmd[:2] == ["git", "merge-base"]:
+            return "base999\n"
+        if cmd[:2] == ["git", "log"]:
+            return "- abc1234 feat: x\n"
+        if cmd[:3] == ["git", "diff", "--stat"]:
+            return " 1 file changed\n"
+        return "diff output"
+
+    monkeypatch.setattr(pr.subprocess, "check_output", fake_check_output)
+
+    ctx = pr.get_pr_git_context("main", (":(exclude)*.lock",))
+
+    assert ctx["head_branch"] == "feat/pr"
+    assert ctx["head_sha"] == "abc1234"
+    assert ctx["merge_base"] == "base999"
+    assert ctx["commits"] == "- abc1234 feat: x"
+    assert ctx["diff_stat"] == "1 file changed"
+    assert ctx["diff"] == "diff output"
+    assert [
+        "git",
+        "log",
+        "--no-merges",
+        "--max-count=50",
+        "--format=- %h %s",
+        "base999..HEAD",
+    ] in calls
+    assert [
+        "git",
+        "diff",
+        "--stat",
+        "base999..HEAD",
+        "--",
+        ".",
+        ":(exclude)*.lock",
+    ] in calls
+    assert [
+        "git",
+        "diff",
+        "base999..HEAD",
+        "--",
+        ".",
+        ":(exclude)*.lock",
+    ] in calls
