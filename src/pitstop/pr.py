@@ -342,13 +342,26 @@ def _format_stage_status(status: str, lang: str) -> str:
     }.get(status, status)
 
 
+def _localize_stage_summary(summary: str, lang: str) -> str:
+    """Переводит стандартные служебные подписи стадий при генерации PR на русском."""
+    if lang != "ru" or not summary:
+        return summary
+    if summary == "AI review approved":
+        return "AI-ревью подтверждено"
+    if summary.startswith("no changes vs "):
+        return f"нет изменений относительно {summary.removeprefix('no changes vs ')}"
+    if summary.startswith("started from "):
+        return f"запуск со стадии {summary.removeprefix('started from ')}"
+    return summary
+
+
 def _format_stage_details(record: StageRecord, lang: str) -> str:
     """Собирает ячейку Details для таблицы верификации."""
     parts: list[str] = []
     if record.command:
         parts.append(f"`{record.command}`")
     if record.summary:
-        parts.append(record.summary)
+        parts.append(_localize_stage_summary(record.summary, lang))
     if record.fix_attempts > 0:
         label = "автофикс" if lang == "ru" else "auto-fixed"
         parts.append(f"{label}: {record.fix_attempts}")

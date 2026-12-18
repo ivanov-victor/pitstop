@@ -530,7 +530,7 @@ def ai_review(
                         name="review",
                         status="passed",
                         fix_attempts=fix_rounds,
-                        summary=f"approved by user ({agent})",
+                        summary="AI review approved",
                     )
                 )
             return

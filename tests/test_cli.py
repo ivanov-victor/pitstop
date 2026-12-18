@@ -86,13 +86,20 @@ def test_ai_review_fix_then_continue(monkeypatch):
     )
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
 
-    cli.ai_review(max_fix_attempts=2)
+    report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(max_fix_attempts=2, agent="agy", report=report)
 
     assert len(agy_calls) == 3
     assert agy_calls[0][2] is False and agy_calls[0][3] is True
     assert agy_calls[1][2] is True and "Bug found in x.py" in agy_calls[1][0]
     assert agy_calls[2][2] is False and agy_calls[2][3] is True
     assert fix_cmds == [cli.LINT_FIX_CMD, cli.TEST_CMD]
+    review_rec = report.get("review")
+    assert review_rec is not None
+    assert review_rec.status == "passed"
+    assert review_rec.fix_attempts == 1
+    assert review_rec.summary == "AI review approved"
+    assert "agy" not in review_rec.summary
 
 
 def test_push_branch_blocks_when_dirty(monkeypatch):
