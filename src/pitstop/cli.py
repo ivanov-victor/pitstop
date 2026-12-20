@@ -35,7 +35,6 @@ from pitstop.pr import (
 LINT_CHECK_CMD = "ruff check ."
 LINT_FIX_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
-NON_FIXABLE_EXIT_CODES = (126, 127)
 MAX_UNTRACKED_HASH_BYTES = 50 * 1024 * 1024
 STAGE_NAMES = ("rebase", "lint", "test", "review", "push", "pr")
 PROTECTED_BRANCHES = ("main", "master")
@@ -300,8 +299,8 @@ def run_agent(
     raise ValueError(f"Unsupported agent: {agent}")
 
 
-def _check_non_fixable_exit(cmd: str, returncode: int) -> None:
-    """Останавливает пайплайн без вызова AI при ошибках запуска самой команды (126/127)."""
+def _check_non_fixable_exit(cmd: str, returncode: int, output: str = "") -> None:
+    """Останавливает пайплайн без вызова AI при ошибках запуска самой команды (126/127 или uv spawn)."""
     if returncode == 127:
         sys.exit(
             f"\n❌ Команда '{cmd}' не найдена (код 127) — AI-автоисправление здесь не поможет.\n"
@@ -310,6 +309,13 @@ def _check_non_fixable_exit(cmd: str, returncode: int) -> None:
     if returncode == 126:
         sys.exit(
             f"\n❌ Нет прав на запуск команды '{cmd}' (код 126) — AI-автоисправление здесь не поможет."
+        )
+    if returncode == 2 and "error: Failed to spawn:" in output:
+        sys.exit(
+            f"\n❌ Не удалось запустить инструмент в команде '{cmd}' (код 2) — "
+            "AI-автоисправление здесь не поможет.\n"
+            f"Проверь команду в {CONFIG_FILENAME}, установи инструмент в проект "
+            "или пропусти стадию через --skip."
         )
 
 
@@ -411,7 +417,7 @@ def run_with_fix(
 ) -> tuple[int, str]:
     """Запускает команду и при ошибке просит AI-агента исправить код, затем повторяет."""
     returncode, output = run_capture(cmd)
-    _check_non_fixable_exit(cmd, returncode)
+    _check_non_fixable_exit(cmd, returncode, output)
 
     for attempt in range(1, max_attempts + 1):
         if returncode == 0:
@@ -433,7 +439,7 @@ def run_with_fix(
                 f"повторный запуск '{cmd}' не имеет смысла."
             )
         returncode, output = run_capture(cmd)
-        _check_non_fixable_exit(cmd, returncode)
+        _check_non_fixable_exit(cmd, returncode, output)
 
     if returncode != 0:
         if max_attempts == 0:

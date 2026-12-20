@@ -77,6 +77,35 @@ def test_run_with_fix_fails_fast_on_non_fixable_exit_codes(monkeypatch, code):
     assert agy_calls == []
 
 
+def test_run_with_fix_fails_fast_on_uv_failed_to_spawn(monkeypatch):
+    agy_calls = []
+    uv_err = (
+        "error: Failed to spawn: ruff\n"
+        "  cause: No such file or directory (os error 2)"
+    )
+
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: (2, uv_err))
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda *args, **kwargs: agy_calls.append(args) or "",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("uv run ruff check --fix .", max_attempts=2)
+
+    assert "AI-автоисправление здесь не поможет" in str(exc_info.value)
+    assert agy_calls == []
+
+    # Regular exit code 2 (e.g. pytest collection error) still invokes AI autofix.
+    outcomes = iter([(2, "ERROR collecting tests/test_x.py"), (0, "1 passed")])
+    fingerprints = iter(["s0", "s1"])
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: next(outcomes))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
+    cli.run_with_fix("uv run pytest", max_attempts=2)
+    assert len(agy_calls) == 1
+
+
 def test_run_with_fix_stops_when_agent_makes_no_edits(monkeypatch):
     capture_calls = []
     agy_calls = []
