@@ -1,0 +1,4 @@
+[commands]
+lint = "uv run ruff check ."
+lint_fix = "uv run ruff check --fix ."
+test = "uv run pytest"

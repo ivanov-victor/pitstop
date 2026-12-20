@@ -21,9 +21,11 @@ def test_run_with_fix_passes_without_calling_ai(monkeypatch):
 
 def test_run_with_fix_recovers_after_ai_edit(monkeypatch):
     outcomes = iter([(1, "E   AssertionError: boom"), (0, "")])
+    fingerprints = iter(["state-0", "state-1"])
     agy_calls = []
 
     monkeypatch.setattr(cli, "run_capture", lambda cmd: next(outcomes))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
     monkeypatch.setattr(
         cli,
         "run_agent",
@@ -40,8 +42,10 @@ def test_run_with_fix_recovers_after_ai_edit(monkeypatch):
 
 def test_run_with_fix_stops_after_max_attempts(monkeypatch):
     agy_calls = []
+    fingerprints = iter(["state-0", "state-1", "state-2", "state-3"])
 
     monkeypatch.setattr(cli, "run_capture", lambda cmd: (1, "lint error"))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
     monkeypatch.setattr(
         cli,
         "run_agent",
@@ -52,6 +56,49 @@ def test_run_with_fix_stops_after_max_attempts(monkeypatch):
         cli.run_with_fix("ruff check .", max_attempts=2)
 
     assert len(agy_calls) == 2
+
+
+@pytest.mark.parametrize("code", [127, 126])
+def test_run_with_fix_fails_fast_on_non_fixable_exit_codes(monkeypatch, code):
+    agy_calls = []
+
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: (code, "command error"))
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda *args, **kwargs: agy_calls.append(args) or "",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("ruff check --fix .", max_attempts=2)
+
+    assert str(code) in str(exc_info.value)
+    assert "AI-автоисправление здесь не поможет" in str(exc_info.value)
+    assert agy_calls == []
+
+
+def test_run_with_fix_stops_when_agent_makes_no_edits(monkeypatch):
+    capture_calls = []
+    agy_calls = []
+
+    def fake_capture(cmd):
+        capture_calls.append(cmd)
+        return (1, "some failure")
+
+    monkeypatch.setattr(cli, "run_capture", fake_capture)
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: "same-hash")
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: agy_calls.append(prompt) or "",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("pytest", max_attempts=2)
+
+    assert "не внёс правок" in str(exc_info.value)
+    assert len(agy_calls) == 1
+    assert len(capture_calls) == 1
 
 
 def test_run_with_fix_zero_attempts_raises_called_process_error(monkeypatch):
@@ -1097,3 +1144,205 @@ def test_build_parser_run_subcommand_flags():
     assert args.agent == "codex"
     assert args.pr_lang == "ru"
     assert args.pr_preview is True
+
+
+def test_parse_skip_stages_variants_and_validation():
+    assert cli.parse_skip_stages(None) == frozenset()
+    assert cli.parse_skip_stages([]) == frozenset()
+    assert cli.parse_skip_stages(["lint"]) == frozenset({"lint"})
+    assert cli.parse_skip_stages(["lint", "test"]) == frozenset({"lint", "test"})
+    assert cli.parse_skip_stages(["lint, test", "review"]) == frozenset(
+        {"lint", "test", "review"}
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.parse_skip_stages(["lint,unknown"])
+    assert "unknown" in str(exc_info.value)
+
+
+def test_main_init_creates_and_respects_force(monkeypatch, tmp_path: Path, capsys):
+    (tmp_path / "uv.lock").write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "init"])
+    cli.main()
+    cfg_path = tmp_path / cli.CONFIG_FILENAME
+    assert cfg_path.is_file()
+    assert "Создан" in capsys.readouterr().out
+
+    cfg_path.write_text("[commands]\nlint = false\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "--force" in str(exc_info.value)
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "init", "--force"])
+    cli.main()
+    assert 'lint = "uv run ruff check ."' in cfg_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["pitstop", "run", "--local"],
+        ["pitstop", "run", "--from", "test", "--local"],
+        ["pitstop", "run", "--from", "review", "--local"],
+    ],
+)
+def test_main_fails_closed_when_config_missing_and_checks_may_run(
+    monkeypatch, tmp_path: Path, argv: list[str]
+):
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "resolve_agent", lambda requested: pytest.fail("agent should not run"))
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    msg = str(exc_info.value)
+    assert ".pitstop.toml" in msg
+    assert "pitstop init" in msg
+
+
+def test_main_allows_missing_config_when_lint_and_test_skipped(
+    monkeypatch, tmp_path: Path
+):
+    executed = []
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--skip", "lint,test,review", "--local"],
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli, "rebase_branch", lambda base_branch: executed.append(("rebase", base_branch))
+    )
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+
+    cli.main()
+    assert executed == [("rebase", "main")]
+
+
+def test_main_allows_missing_config_from_pr_but_rejects_broken_config(
+    monkeypatch, tmp_path: Path
+):
+    called = []
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "pr", "--pr-preview"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(
+        cli, "create_pr", lambda *args, **kwargs: called.append("pr")
+    )
+
+    cli.main()
+    assert called == ["pr"]
+
+    (tmp_path / cli.CONFIG_FILENAME).write_text("[broken", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "TOML" in str(exc_info.value)
+
+
+def test_main_uses_configured_commands_and_handles_disabled_and_skip(
+    monkeypatch, tmp_path: Path
+):
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        "[commands]\n"
+        'lint = "custom-lint"\n'
+        'lint_fix = "custom-lint --fix"\n'
+        "test = false\n",
+        encoding="utf-8",
+    )
+    run_cmds = []
+    captured_reports = []
+
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "--from", "lint", "--pr-preview"]
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli, "resolve_agent", lambda requested: "agy")
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: run_cmds.append(cmd) or (0, "ok"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda *args, **kwargs: kwargs["report"].record(
+            pr.StageRecord(name="review", status="passed", summary="AI review approved")
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_pr",
+        lambda base_branch, agent, report, **kwargs: captured_reports.append(report),
+    )
+
+    cli.main()
+    assert run_cmds == ["custom-lint --fix"]
+    report = captured_reports[0]
+    assert report.get("lint").command == "custom-lint --fix"
+    assert report.get("test").status == "skipped"
+    assert report.get("test").summary == "disabled in .pitstop.toml"
+
+    captured_reports.clear()
+    run_cmds.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "lint", "--skip", "lint", "--pr-preview"],
+    )
+    cli.main()
+    assert run_cmds == []
+    assert captured_reports[0].get("lint").status == "skipped"
+    assert captured_reports[0].get("lint").summary == "skipped via --skip"
+
+
+def test_ai_review_fix_respects_skip_stages_and_commands(monkeypatch):
+    fix_cmds = []
+    answers = iter(["f", "y"])
+    commands = cli.CommandsConfig(
+        lint="make lint",
+        lint_fix="make lint-fix",
+        test="make test",
+    )
+
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()"
+    )
+    monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: "Fix me")
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts=2, agent="agy": fix_cmds.append(cmd),
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        skip_stages=frozenset({"test"}),
+        commands=commands,
+    )
+    assert fix_cmds == ["make lint-fix"]
