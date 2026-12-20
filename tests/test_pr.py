@@ -419,3 +419,19 @@ def test_get_pr_git_context_uses_committed_head_range(monkeypatch):
         ".",
         ":(exclude)*.lock",
     ] in calls
+
+
+def test_render_verification_section_localizes_skip_and_disabled_summaries():
+    report = pr.PipelineReport(base_branch="main", head_branch="feat/cfg", head_sha="abc1234")
+    report.record(pr.StageRecord(name="lint", status="skipped", summary="skipped via --skip"))
+    report.record(
+        pr.StageRecord(name="test", status="skipped", summary="disabled in .pitstop.toml")
+    )
+
+    section_ru = pr.render_verification_section(report, lang="ru")
+    assert "пропущена (--skip)" in section_ru
+    assert "отключена в .pitstop.toml" in section_ru
+
+    section_en = pr.render_verification_section(report, lang="en")
+    assert "skipped via --skip" in section_en
+    assert "disabled in .pitstop.toml" in section_en

@@ -21,9 +21,11 @@ def test_run_with_fix_passes_without_calling_ai(monkeypatch):
 
 def test_run_with_fix_recovers_after_ai_edit(monkeypatch):
     outcomes = iter([(1, "E   AssertionError: boom"), (0, "")])
+    fingerprints = iter(["state-0", "state-1"])
     agy_calls = []
 
     monkeypatch.setattr(cli, "run_capture", lambda cmd: next(outcomes))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
     monkeypatch.setattr(
         cli,
         "run_agent",
@@ -40,8 +42,10 @@ def test_run_with_fix_recovers_after_ai_edit(monkeypatch):
 
 def test_run_with_fix_stops_after_max_attempts(monkeypatch):
     agy_calls = []
+    fingerprints = iter(["state-0", "state-1", "state-2", "state-3"])
 
     monkeypatch.setattr(cli, "run_capture", lambda cmd: (1, "lint error"))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
     monkeypatch.setattr(
         cli,
         "run_agent",
@@ -52,6 +56,78 @@ def test_run_with_fix_stops_after_max_attempts(monkeypatch):
         cli.run_with_fix("ruff check .", max_attempts=2)
 
     assert len(agy_calls) == 2
+
+
+@pytest.mark.parametrize("code", [127, 126])
+def test_run_with_fix_fails_fast_on_non_fixable_exit_codes(monkeypatch, code):
+    agy_calls = []
+
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: (code, "command error"))
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda *args, **kwargs: agy_calls.append(args) or "",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("ruff check --fix .", max_attempts=2)
+
+    assert str(code) in str(exc_info.value)
+    assert "AI-автоисправление здесь не поможет" in str(exc_info.value)
+    assert agy_calls == []
+
+
+def test_run_with_fix_fails_fast_on_uv_failed_to_spawn(monkeypatch):
+    agy_calls = []
+    uv_err = (
+        "error: Failed to spawn: ruff\n"
+        "  cause: No such file or directory (os error 2)"
+    )
+
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: (2, uv_err))
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda *args, **kwargs: agy_calls.append(args) or "",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("uv run ruff check --fix .", max_attempts=2)
+
+    assert "AI-автоисправление здесь не поможет" in str(exc_info.value)
+    assert agy_calls == []
+
+    # Regular exit code 2 (e.g. pytest collection error) still invokes AI autofix.
+    outcomes = iter([(2, "ERROR collecting tests/test_x.py"), (0, "1 passed")])
+    fingerprints = iter(["s0", "s1"])
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: next(outcomes))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
+    cli.run_with_fix("uv run pytest", max_attempts=2)
+    assert len(agy_calls) == 1
+
+
+def test_run_with_fix_stops_when_agent_makes_no_edits(monkeypatch):
+    capture_calls = []
+    agy_calls = []
+
+    def fake_capture(cmd):
+        capture_calls.append(cmd)
+        return (1, "some failure")
+
+    monkeypatch.setattr(cli, "run_capture", fake_capture)
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: "same-hash")
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: agy_calls.append(prompt) or "",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("pytest", max_attempts=2)
+
+    assert "не внёс правок" in str(exc_info.value)
+    assert len(agy_calls) == 1
+    assert len(capture_calls) == 1
 
 
 def test_run_with_fix_zero_attempts_raises_called_process_error(monkeypatch):
@@ -1097,3 +1173,413 @@ def test_build_parser_run_subcommand_flags():
     assert args.agent == "codex"
     assert args.pr_lang == "ru"
     assert args.pr_preview is True
+
+
+def test_parse_skip_stages_variants_and_validation():
+    assert cli.parse_skip_stages(None) == frozenset()
+    assert cli.parse_skip_stages([]) == frozenset()
+    assert cli.parse_skip_stages(["lint"]) == frozenset({"lint"})
+    assert cli.parse_skip_stages(["lint", "test"]) == frozenset({"lint", "test"})
+    assert cli.parse_skip_stages(["lint, test", "review"]) == frozenset(
+        {"lint", "test", "review"}
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.parse_skip_stages(["lint,unknown"])
+    assert "unknown" in str(exc_info.value)
+
+
+def test_main_init_creates_and_respects_force(monkeypatch, tmp_path: Path, capsys):
+    (tmp_path / "uv.lock").write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "init"])
+    cli.main()
+    cfg_path = tmp_path / cli.CONFIG_FILENAME
+    assert cfg_path.is_file()
+    assert "Создан" in capsys.readouterr().out
+
+    cfg_path.write_text("[commands]\nlint = false\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "--force" in str(exc_info.value)
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "init", "--force"])
+    cli.main()
+    assert 'lint = "uv run ruff check ."' in cfg_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["pitstop", "run", "--from", "lint", "--local"],
+        ["pitstop", "run", "--from", "test", "--local"],
+        ["pitstop", "run", "--from", "review", "--local"],
+    ],
+)
+def test_main_fails_closed_when_config_missing_and_checks_may_run(
+    monkeypatch, tmp_path: Path, argv: list[str]
+):
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "rebase_branch", lambda base_branch: None)
+    monkeypatch.setattr(cli, "resolve_agent", lambda requested: pytest.fail("agent should not run"))
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    msg = str(exc_info.value)
+    assert ".pitstop.toml" in msg
+    assert "pitstop init" in msg
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["pitstop", "run", "--local"],
+        ["pitstop", "run", "--skip", "lint,test,review", "--local", "--agent", "codex"],
+    ],
+)
+def test_main_validates_agent_before_rebase(monkeypatch, tmp_path: Path, argv: list[str]):
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli,
+        "rebase_branch",
+        lambda base_branch: pytest.fail("rebase must not run when required agent is missing"),
+    )
+
+    with pytest.raises(SystemExit):
+        cli.main()
+
+
+def test_main_loads_config_after_rebase(monkeypatch, tmp_path: Path):
+    events = []
+
+    def fake_rebase(base_branch):
+        events.append(("rebase", base_branch))
+        (tmp_path / cli.CONFIG_FILENAME).write_text(
+            '[commands]\nlint = "rebased-lint"\ntest = "rebased-test"\n',
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "--local", "--no-fix", "--skip", "review"]
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "rebase_branch", fake_rebase)
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: events.append(("cmd", cmd)) or (0, "ok"),
+    )
+
+    cli.main()
+    assert events == [
+        ("rebase", "main"),
+        ("cmd", "rebased-lint"),
+        ("cmd", "rebased-test"),
+    ]
+
+
+def test_main_allows_missing_config_when_lint_and_test_skipped(
+    monkeypatch, tmp_path: Path
+):
+    executed = []
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--skip", "lint,test,review", "--local"],
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli, "rebase_branch", lambda base_branch: executed.append(("rebase", base_branch))
+    )
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+
+    cli.main()
+    assert executed == [("rebase", "main")]
+
+
+def test_main_allows_missing_config_from_pr_but_rejects_broken_config(
+    monkeypatch, tmp_path: Path
+):
+    called = []
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "pr", "--pr-preview"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(
+        cli, "create_pr", lambda *args, **kwargs: called.append("pr")
+    )
+
+    cli.main()
+    assert called == ["pr"]
+
+    (tmp_path / cli.CONFIG_FILENAME).write_text("[broken", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "TOML" in str(exc_info.value)
+
+
+def test_main_uses_configured_commands_and_handles_disabled_and_skip(
+    monkeypatch, tmp_path: Path
+):
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        "[commands]\n"
+        'lint = "custom-lint"\n'
+        'lint_fix = "custom-lint --fix"\n'
+        "test = false\n",
+        encoding="utf-8",
+    )
+    run_cmds = []
+    captured_reports = []
+
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "--from", "lint", "--pr-preview"]
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli, "resolve_agent", lambda requested: "agy")
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: run_cmds.append(cmd) or (0, "ok"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda *args, **kwargs: kwargs["report"].record(
+            pr.StageRecord(name="review", status="passed", summary="AI review approved")
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_pr",
+        lambda base_branch, agent, report, **kwargs: captured_reports.append(report),
+    )
+
+    cli.main()
+    assert run_cmds == ["custom-lint --fix"]
+    report = captured_reports[0]
+    assert report.get("lint").command == "custom-lint --fix"
+    assert report.get("test").status == "skipped"
+    assert report.get("test").summary == "disabled in .pitstop.toml"
+
+    captured_reports.clear()
+    run_cmds.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "lint", "--skip", "lint", "--pr-preview"],
+    )
+    cli.main()
+    assert run_cmds == []
+    assert captured_reports[0].get("lint").status == "skipped"
+    assert captured_reports[0].get("lint").summary == "skipped via --skip"
+
+
+def test_ai_review_fix_respects_skip_stages_and_commands(monkeypatch):
+    fix_cmds = []
+    answers = iter(["f", "y"])
+    commands = cli.CommandsConfig(
+        lint="make lint",
+        lint_fix="make lint-fix",
+        test="make test",
+    )
+
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()"
+    )
+    monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: "Fix me")
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts=2, agent="agy": fix_cmds.append(cmd),
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        skip_stages=frozenset({"test"}),
+        commands=commands,
+    )
+    assert fix_cmds == ["make lint-fix"]
+
+
+def test_get_worktree_fingerprint_handles_non_ascii_binary_and_head_changes(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], check=True)
+
+    # Non-ASCII untracked file with spaces
+    cyrillic = tmp_path / "новый файл.py"
+    cyrillic.write_text("x = 1\n", encoding="utf-8")
+    fp1 = cli._get_worktree_fingerprint()
+    cyrillic.write_text("x = 2\n", encoding="utf-8")
+    fp2 = cli._get_worktree_fingerprint()
+    assert fp1 is not None and fp2 is not None
+    assert fp1 != fp2
+
+    # Repeated edits to a tracked binary file
+    bin_file = tmp_path / "data.bin"
+    bin_file.write_bytes(b"\x00\x01\x02\x03")
+    subprocess.run(["git", "add", "data.bin"], check=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, capture_output=True)
+    cyrillic.unlink()
+
+    bin_file.write_bytes(b"\x00\x01\x02\x04")
+    bin_fp1 = cli._get_worktree_fingerprint()
+    bin_file.write_bytes(b"\x00\x01\x02\x05")
+    bin_fp2 = cli._get_worktree_fingerprint()
+    assert bin_fp1 is not None and bin_fp2 is not None
+    assert bin_fp1 != bin_fp2
+
+    # Clean worktree fingerprint changes when HEAD advances
+    subprocess.run(["git", "add", "data.bin"], check=True)
+    subprocess.run(["git", "commit", "-m", "bin1"], check=True, capture_output=True)
+    head_fp1 = cli._get_worktree_fingerprint()
+    (tmp_path / "note.txt").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "note.txt"], check=True)
+    subprocess.run(["git", "commit", "-m", "bin2"], check=True, capture_output=True)
+    head_fp2 = cli._get_worktree_fingerprint()
+    assert head_fp1 is not None and head_fp2 is not None
+    assert head_fp1 != head_fp2
+
+
+def test_get_worktree_fingerprint_returns_none_on_missing_git_or_diff_error(monkeypatch):
+    def raise_missing(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(cli.subprocess, "run", raise_missing)
+    assert cli._get_worktree_fingerprint() is None
+
+    def fail_diff(cmd, **kwargs):
+        if cmd[:2] == ["git", "diff"]:
+            return SimpleNamespace(returncode=128, stdout=b"")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(cli.subprocess, "run", fail_diff)
+    assert cli._get_worktree_fingerprint() is None
+
+
+def test_main_non_ai_run_ignores_missing_env_agent_but_validates_explicit_flag(
+    monkeypatch, tmp_path: Path
+):
+    executed = []
+    monkeypatch.setenv("PITSTOP_AGENT", "codex")
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli, "rebase_branch", lambda base_branch: executed.append(("rebase", base_branch))
+    )
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "--skip", "lint,test,review", "--local"]
+    )
+    cli.main()
+    assert executed == [("rebase", "main")]
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--skip", "lint,test,review", "--local", "--agent", "codex"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "codex" in str(exc_info.value)
+
+
+def test_get_worktree_fingerprint_uses_repo_root_and_total_budget(
+    tmp_path: Path, monkeypatch
+):
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir)
+
+    target = tmp_path / "root_note.txt"
+    target.write_text("v1\n", encoding="utf-8")
+    fp1 = cli._get_worktree_fingerprint()
+    target.write_text("v2\n", encoding="utf-8")
+    fp2 = cli._get_worktree_fingerprint()
+    assert fp1 is not None and fp2 is not None
+    assert fp1 != fp2
+
+    # Exhaust total budget across multiple untracked files (not per file).
+    monkeypatch.setattr(cli, "MAX_UNTRACKED_HASH_BYTES", 5)
+    target.unlink()
+    f_a = tmp_path / "a.txt"
+    f_b = tmp_path / "b.txt"
+    f_a.write_bytes(b"1234")  # 4 bytes <= 5 remaining -> hashed; 1 byte left
+    f_b.write_bytes(b"abcd")  # 4 bytes > 1 remaining -> metadata only
+    digest_calls = []
+    real_file_digest = cli.hashlib.file_digest
+
+    def tracking_digest(fh, algo):
+        digest_calls.append(Path(fh.name).name)
+        return real_file_digest(fh, algo)
+
+    monkeypatch.setattr(cli.hashlib, "file_digest", tracking_digest)
+    assert cli._get_worktree_fingerprint() is not None
+    assert digest_calls == ["a.txt"]
+
+
+def test_get_worktree_fingerprint_disables_ext_diff_and_textconv(
+    tmp_path: Path, monkeypatch
+):
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append(cmd)
+        if cmd[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return SimpleNamespace(returncode=0, stdout=str(tmp_path).encode() + b"\n")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    assert cli._get_worktree_fingerprint() is not None
+
+    diff_cmds = [cmd for cmd in recorded if cmd[:2] == ["git", "diff"]]
+    assert diff_cmds == [
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary"],
+        ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary"],
+    ]

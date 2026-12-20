@@ -348,6 +348,10 @@ def _localize_stage_summary(summary: str, lang: str) -> str:
         return summary
     if summary == "AI review approved":
         return "AI-ревью подтверждено"
+    if summary == "skipped via --skip":
+        return "пропущена (--skip)"
+    if summary == "disabled in .pitstop.toml":
+        return "отключена в .pitstop.toml"
     if summary.startswith("no changes vs "):
         return f"нет изменений относительно {summary.removeprefix('no changes vs ')}"
     if summary.startswith("started from "):
