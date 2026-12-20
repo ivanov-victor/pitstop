@@ -84,14 +84,18 @@ def load_config(
     """Загружает и строго валидирует .pitstop.toml в корне репозитория."""
     root = repo_root or Path.cwd()
     cfg_path = root / CONFIG_FILENAME
-    if not cfg_path.is_file():
+    if not cfg_path.exists() and not cfg_path.is_symlink():
         if required:
             raise ConfigError(_missing_config_message(cfg_path))
         return None
+    if not cfg_path.is_file():
+        raise ConfigError(
+            f"Путь {CONFIG_FILENAME} ({cfg_path}) не является обычным файлом."
+        )
 
     try:
         raw_text = cfg_path.read_text(encoding="utf-8")
-    except OSError as err:
+    except (OSError, UnicodeDecodeError) as err:
         raise ConfigError(f"Не удалось прочитать {cfg_path}: {err}") from err
 
     try:
@@ -191,10 +195,17 @@ def init_config(repo_root: Path | None = None, *, force: bool = False) -> Path:
     """Создаёт стартовый файл .pitstop.toml в корне репозитория."""
     root = repo_root or Path.cwd()
     cfg_path = root / CONFIG_FILENAME
-    if cfg_path.exists() and not force:
+    if (cfg_path.exists() or cfg_path.is_symlink()) and not force:
         raise ConfigError(
             f"Файл {CONFIG_FILENAME} уже существует ({cfg_path}). "
             "Используй 'pitstop init --force' для перезаписи."
         )
-    cfg_path.write_text(render_init_template(root), encoding="utf-8")
+    if cfg_path.is_dir():
+        raise ConfigError(
+            f"Не удалось перезаписать {cfg_path}: по этому пути находится директория."
+        )
+    try:
+        cfg_path.write_text(render_init_template(root), encoding="utf-8")
+    except OSError as err:
+        raise ConfigError(f"Не удалось записать {cfg_path}: {err}") from err
     return cfg_path

@@ -114,3 +114,62 @@ def test_init_config_refuses_overwrite_without_force(tmp_path: Path):
 
     config.init_config(tmp_path, force=True)
     assert 'test = "uv run pytest"' in created.read_text(encoding="utf-8")
+
+
+def test_load_config_invalid_utf8_raises_config_error(tmp_path: Path):
+    (tmp_path / config.CONFIG_FILENAME).write_bytes(b"\xff\xfe\x00invalid")
+
+    with pytest.raises(config.ConfigError) as exc_info:
+        config.load_config(tmp_path, required=False)
+    assert "Не удалось прочитать" in str(exc_info.value)
+
+
+def test_load_config_directory_and_broken_symlink_raise_config_error(tmp_path: Path):
+    dir_repo = tmp_path / "dir_repo"
+    dir_repo.mkdir()
+    (dir_repo / config.CONFIG_FILENAME).mkdir()
+
+    for required in (True, False):
+        with pytest.raises(config.ConfigError) as exc_info:
+            config.load_config(dir_repo, required=required)
+        assert "не является обычным файлом" in str(exc_info.value)
+
+    sym_repo = tmp_path / "sym_repo"
+    sym_repo.mkdir()
+    (sym_repo / config.CONFIG_FILENAME).symlink_to(sym_repo / "missing.toml")
+
+    for required in (True, False):
+        with pytest.raises(config.ConfigError) as exc_info:
+            config.load_config(sym_repo, required=required)
+        assert "не является обычным файлом" in str(exc_info.value)
+
+
+def test_init_config_handles_directory_broken_symlink_and_write_error(
+    tmp_path: Path, monkeypatch
+):
+    dir_repo = tmp_path / "dir_repo"
+    dir_repo.mkdir()
+    (dir_repo / config.CONFIG_FILENAME).mkdir()
+
+    with pytest.raises(config.ConfigError) as exc_info:
+        config.init_config(dir_repo, force=True)
+    assert "директория" in str(exc_info.value)
+
+    sym_repo = tmp_path / "sym_repo"
+    sym_repo.mkdir()
+    (sym_repo / config.CONFIG_FILENAME).symlink_to(sym_repo / "missing.toml")
+
+    with pytest.raises(config.ConfigError) as exc_info:
+        config.init_config(sym_repo, force=False)
+    assert "--force" in str(exc_info.value)
+
+    err_repo = tmp_path / "err_repo"
+    err_repo.mkdir()
+
+    def raise_perm(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(Path, "write_text", raise_perm)
+    with pytest.raises(config.ConfigError) as exc_info:
+        config.init_config(err_repo, force=True)
+    assert "Не удалось записать" in str(exc_info.value)

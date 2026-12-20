@@ -36,6 +36,7 @@ LINT_CHECK_CMD = "ruff check ."
 LINT_FIX_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
 NON_FIXABLE_EXIT_CODES = (126, 127)
+MAX_UNTRACKED_HASH_BYTES = 50 * 1024 * 1024
 STAGE_NAMES = ("rebase", "lint", "test", "review", "push", "pr")
 PROTECTED_BRANCHES = ("main", "master")
 AGENT_NAMES = ("agy", "codex")
@@ -314,47 +315,74 @@ def _check_non_fixable_exit(cmd: str, returncode: int) -> None:
 
 def _get_worktree_fingerprint() -> str | None:
     """Возвращает хеш текущего состояния рабочего дерева git или None, если git недоступен."""
-    status_res = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-uall"],
-        text=True,
-        errors="replace",
-        capture_output=True,
-        check=False,
-    )
+    try:
+        status_res = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-uall", "-z"],
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return None
     if status_res.returncode != 0:
         return None
 
     hasher = hashlib.sha256()
-    hasher.update(status_res.stdout.encode("utf-8", errors="replace"))
+    hasher.update(status_res.stdout)
 
-    for diff_cmd in (["git", "diff"], ["git", "diff", "--cached"]):
-        diff_res = subprocess.run(
-            diff_cmd,
-            text=True,
-            errors="replace",
+    try:
+        head_res = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
             capture_output=True,
             check=False,
         )
-        hasher.update(b"\0")
-        hasher.update(diff_res.stdout.encode("utf-8", errors="replace"))
+    except FileNotFoundError:
+        return None
+    hasher.update(b"\0")
+    hasher.update(head_res.stdout if head_res.returncode == 0 else b"<unborn>")
 
-    for line in status_res.stdout.splitlines():
-        if not line.startswith("?? "):
-            continue
-        raw_path = line[3:].strip()
-        if raw_path.startswith('"') and raw_path.endswith('"'):
-            try:
-                parsed = shlex.split(raw_path)
-                raw_path = parsed[0] if parsed else raw_path[1:-1]
-            except ValueError:
-                raw_path = raw_path[1:-1]
-        file_path = Path(raw_path)
+    for diff_cmd in (["git", "diff", "--binary"], ["git", "diff", "--cached", "--binary"]):
         try:
-            if file_path.is_file():
-                hasher.update(b"\0")
-                hasher.update(raw_path.encode("utf-8", errors="replace"))
-                hasher.update(b"\0")
-                hasher.update(file_path.read_bytes())
+            diff_res = subprocess.run(
+                diff_cmd,
+                capture_output=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            return None
+        if diff_res.returncode != 0:
+            return None
+        hasher.update(b"\0")
+        hasher.update(diff_res.stdout)
+
+    tokens = status_res.stdout.split(b"\0")
+    idx = 0
+    while idx < len(tokens) and tokens[idx]:
+        entry = tokens[idx]
+        if len(entry) >= 2 and (
+            entry[0:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C")
+        ):
+            idx += 2
+        else:
+            idx += 1
+
+        if not entry.startswith(b"?? "):
+            continue
+        raw_path = entry[3:]
+        file_path = Path(os.fsdecode(raw_path))
+        hasher.update(b"\0")
+        hasher.update(raw_path)
+        hasher.update(b"\0")
+        try:
+            if file_path.is_symlink():
+                hasher.update(b"symlink:")
+                hasher.update(os.fsencode(os.readlink(file_path)))
+            elif file_path.is_file():
+                st = file_path.stat()
+                if st.st_size <= MAX_UNTRACKED_HASH_BYTES:
+                    with file_path.open("rb") as fh:
+                        hasher.update(hashlib.file_digest(fh, "sha256").digest())
+                else:
+                    hasher.update(f"large:{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
         except OSError:
             pass
 
@@ -1079,8 +1107,7 @@ def main() -> None:
     elif "pr" in active_stages:
         agent = resolve_optional_agent(args.agent)
     else:
-        explicit = args.agent or os.environ.get("PITSTOP_AGENT")
-        agent = resolve_agent(explicit) if explicit else None
+        agent = resolve_agent(args.agent) if args.agent else None
 
     report = PipelineReport(
         base_branch=base_branch,

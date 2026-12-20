@@ -1346,3 +1346,94 @@ def test_ai_review_fix_respects_skip_stages_and_commands(monkeypatch):
         commands=commands,
     )
     assert fix_cmds == ["make lint-fix"]
+
+
+def test_get_worktree_fingerprint_handles_non_ascii_binary_and_head_changes(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], check=True)
+
+    # Non-ASCII untracked file with spaces
+    cyrillic = tmp_path / "новый файл.py"
+    cyrillic.write_text("x = 1\n", encoding="utf-8")
+    fp1 = cli._get_worktree_fingerprint()
+    cyrillic.write_text("x = 2\n", encoding="utf-8")
+    fp2 = cli._get_worktree_fingerprint()
+    assert fp1 is not None and fp2 is not None
+    assert fp1 != fp2
+
+    # Repeated edits to a tracked binary file
+    bin_file = tmp_path / "data.bin"
+    bin_file.write_bytes(b"\x00\x01\x02\x03")
+    subprocess.run(["git", "add", "data.bin"], check=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, capture_output=True)
+    cyrillic.unlink()
+
+    bin_file.write_bytes(b"\x00\x01\x02\x04")
+    bin_fp1 = cli._get_worktree_fingerprint()
+    bin_file.write_bytes(b"\x00\x01\x02\x05")
+    bin_fp2 = cli._get_worktree_fingerprint()
+    assert bin_fp1 is not None and bin_fp2 is not None
+    assert bin_fp1 != bin_fp2
+
+    # Clean worktree fingerprint changes when HEAD advances
+    subprocess.run(["git", "add", "data.bin"], check=True)
+    subprocess.run(["git", "commit", "-m", "bin1"], check=True, capture_output=True)
+    head_fp1 = cli._get_worktree_fingerprint()
+    (tmp_path / "note.txt").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "note.txt"], check=True)
+    subprocess.run(["git", "commit", "-m", "bin2"], check=True, capture_output=True)
+    head_fp2 = cli._get_worktree_fingerprint()
+    assert head_fp1 is not None and head_fp2 is not None
+    assert head_fp1 != head_fp2
+
+
+def test_get_worktree_fingerprint_returns_none_on_missing_git_or_diff_error(monkeypatch):
+    def raise_missing(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(cli.subprocess, "run", raise_missing)
+    assert cli._get_worktree_fingerprint() is None
+
+    def fail_diff(cmd, **kwargs):
+        if cmd[:2] == ["git", "diff"]:
+            return SimpleNamespace(returncode=128, stdout=b"")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(cli.subprocess, "run", fail_diff)
+    assert cli._get_worktree_fingerprint() is None
+
+
+def test_main_non_ai_run_ignores_missing_env_agent_but_validates_explicit_flag(
+    monkeypatch, tmp_path: Path
+):
+    executed = []
+    monkeypatch.setenv("PITSTOP_AGENT", "codex")
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli, "rebase_branch", lambda base_branch: executed.append(("rebase", base_branch))
+    )
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "--skip", "lint,test,review", "--local"]
+    )
+    cli.main()
+    assert executed == [("rebase", "main")]
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--skip", "lint,test,review", "--local", "--agent", "codex"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "codex" in str(exc_info.value)
