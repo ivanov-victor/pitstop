@@ -200,6 +200,13 @@ def init_config(repo_root: Path | None = None, *, force: bool = False) -> Path:
             f"Файл {CONFIG_FILENAME} уже существует ({cfg_path}). "
             "Используй 'pitstop init --force' для перезаписи."
         )
+    if cfg_path.is_symlink():
+        try:
+            cfg_path.unlink()
+        except OSError as err:
+            raise ConfigError(
+                f"Не удалось удалить симлинк {cfg_path}: {err}"
+            ) from err
     if cfg_path.is_dir():
         raise ConfigError(
             f"Не удалось перезаписать {cfg_path}: по этому пути находится директория."

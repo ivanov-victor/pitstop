@@ -316,6 +316,18 @@ def _check_non_fixable_exit(cmd: str, returncode: int) -> None:
 def _get_worktree_fingerprint() -> str | None:
     """Возвращает хеш текущего состояния рабочего дерева git или None, если git недоступен."""
     try:
+        top_res = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return None
+    if top_res.returncode != 0:
+        return None
+    repo_root = Path(os.fsdecode(top_res.stdout.rstrip(b"\r\n")))
+
+    try:
         status_res = subprocess.run(
             ["git", "status", "--porcelain=v1", "-uall", "-z"],
             capture_output=True,
@@ -340,7 +352,10 @@ def _get_worktree_fingerprint() -> str | None:
     hasher.update(b"\0")
     hasher.update(head_res.stdout if head_res.returncode == 0 else b"<unborn>")
 
-    for diff_cmd in (["git", "diff", "--binary"], ["git", "diff", "--cached", "--binary"]):
+    for diff_cmd in (
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary"],
+        ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary"],
+    ):
         try:
             diff_res = subprocess.run(
                 diff_cmd,
@@ -354,6 +369,7 @@ def _get_worktree_fingerprint() -> str | None:
         hasher.update(b"\0")
         hasher.update(diff_res.stdout)
 
+    remaining_budget = MAX_UNTRACKED_HASH_BYTES
     tokens = status_res.stdout.split(b"\0")
     idx = 0
     while idx < len(tokens) and tokens[idx]:
@@ -368,7 +384,7 @@ def _get_worktree_fingerprint() -> str | None:
         if not entry.startswith(b"?? "):
             continue
         raw_path = entry[3:]
-        file_path = Path(os.fsdecode(raw_path))
+        file_path = repo_root / Path(os.fsdecode(raw_path))
         hasher.update(b"\0")
         hasher.update(raw_path)
         hasher.update(b"\0")
@@ -378,7 +394,8 @@ def _get_worktree_fingerprint() -> str | None:
                 hasher.update(os.fsencode(os.readlink(file_path)))
             elif file_path.is_file():
                 st = file_path.stat()
-                if st.st_size <= MAX_UNTRACKED_HASH_BYTES:
+                if st.st_size <= remaining_budget:
+                    remaining_budget -= st.st_size
                     with file_path.open("rb") as fh:
                         hasher.update(hashlib.file_digest(fh, "sha256").digest())
                 else:
@@ -1037,6 +1054,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_run_agent(
+    args: argparse.Namespace,
+    active_stages: set[str],
+    max_fix: int,
+    commands: CommandsConfig | None,
+) -> str | None:
+    """Определяет и валидирует AI-агент с учётом фактически активных стадий."""
+    lint_runs = "lint" in active_stages and (
+        commands is None or commands.resolve_lint(max_fix) is not None
+    )
+    test_runs = "test" in active_stages and (
+        commands is None or commands.test is not None
+    )
+    if "review" in active_stages or (max_fix > 0 and (lint_runs or test_runs)):
+        return resolve_agent(args.agent)
+    if "pr" in active_stages:
+        return resolve_optional_agent(args.agent)
+    return resolve_agent(args.agent) if args.agent else None
+
+
 def main() -> None:
     """Точка входа CLI pitstop."""
     parser = build_parser()
@@ -1090,31 +1127,32 @@ def main() -> None:
             and ("lint" not in skip_stages or "test" not in skip_stages)
         )
     )
+    report = PipelineReport(
+        base_branch=base_branch,
+        head_branch=branch,
+        started_from=args.start_from,
+    )
+
+    ran_rebase = False
+    if "rebase" in active_stages:
+        print("\n=== Стадия: rebase ===")
+        try:
+            _run_rebase_stage(base_branch, report)
+        except subprocess.CalledProcessError as err:
+            sys.exit(
+                f"\n❌ Стадия 'rebase' упала (код {err.returncode}). "
+                "Продолжить после правки: pitstop run --from rebase"
+            )
+        ran_rebase = True
+
     try:
         config = load_config(repo_root, required=needs_config)
     except ConfigError as err:
         sys.exit(f"\n❌ {err}")
     commands = config.commands if config is not None else None
 
-    lint_runs = "lint" in active_stages and (
-        commands is None or commands.resolve_lint(max_fix) is not None
-    )
-    test_runs = "test" in active_stages and (
-        commands is None or commands.test is not None
-    )
-    if "review" in active_stages or (max_fix > 0 and (lint_runs or test_runs)):
-        agent = resolve_agent(args.agent)
-    elif "pr" in active_stages:
-        agent = resolve_optional_agent(args.agent)
-    else:
-        agent = resolve_agent(args.agent) if args.agent else None
-
-    report = PipelineReport(
-        base_branch=base_branch,
-        head_branch=branch,
-        agent=agent or "",
-        started_from=args.start_from,
-    )
+    agent = _resolve_run_agent(args, active_stages, max_fix, commands)
+    report.agent = agent or ""
 
     started = False
     for name, fn in build_stages(
@@ -1129,6 +1167,8 @@ def main() -> None:
     ):
         if name == args.start_from:
             started = True
+        if name == "rebase" and ran_rebase:
+            continue
         if not started:
             if name in PRE_PR_STAGES:
                 report.record(

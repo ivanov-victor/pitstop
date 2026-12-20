@@ -1197,6 +1197,7 @@ def test_main_fails_closed_when_config_missing_and_checks_may_run(
     monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
     monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
     monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "rebase_branch", lambda base_branch: None)
     monkeypatch.setattr(cli, "resolve_agent", lambda requested: pytest.fail("agent should not run"))
 
     with pytest.raises(SystemExit) as exc_info:
@@ -1205,6 +1206,40 @@ def test_main_fails_closed_when_config_missing_and_checks_may_run(
     msg = str(exc_info.value)
     assert ".pitstop.toml" in msg
     assert "pitstop init" in msg
+
+
+def test_main_loads_config_after_rebase(monkeypatch, tmp_path: Path):
+    events = []
+
+    def fake_rebase(base_branch):
+        events.append(("rebase", base_branch))
+        (tmp_path / cli.CONFIG_FILENAME).write_text(
+            '[commands]\nlint = "rebased-lint"\ntest = "rebased-test"\n',
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "--local", "--no-fix", "--skip", "review"]
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "rebase_branch", fake_rebase)
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: events.append(("cmd", cmd)) or (0, "ok"),
+    )
+
+    cli.main()
+    assert events == [
+        ("rebase", "main"),
+        ("cmd", "rebased-lint"),
+        ("cmd", "rebased-test"),
+    ]
 
 
 def test_main_allows_missing_config_when_lint_and_test_skipped(
@@ -1437,3 +1472,59 @@ def test_main_non_ai_run_ignores_missing_env_agent_but_validates_explicit_flag(
     with pytest.raises(SystemExit) as exc_info:
         cli.main()
     assert "codex" in str(exc_info.value)
+
+
+def test_get_worktree_fingerprint_uses_repo_root_and_total_budget(
+    tmp_path: Path, monkeypatch
+):
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir)
+
+    target = tmp_path / "root_note.txt"
+    target.write_text("v1\n", encoding="utf-8")
+    fp1 = cli._get_worktree_fingerprint()
+    target.write_text("v2\n", encoding="utf-8")
+    fp2 = cli._get_worktree_fingerprint()
+    assert fp1 is not None and fp2 is not None
+    assert fp1 != fp2
+
+    # Exhaust total budget across multiple untracked files (not per file).
+    monkeypatch.setattr(cli, "MAX_UNTRACKED_HASH_BYTES", 5)
+    target.unlink()
+    f_a = tmp_path / "a.txt"
+    f_b = tmp_path / "b.txt"
+    f_a.write_bytes(b"1234")  # 4 bytes <= 5 remaining -> hashed; 1 byte left
+    f_b.write_bytes(b"abcd")  # 4 bytes > 1 remaining -> metadata only
+    digest_calls = []
+    real_file_digest = cli.hashlib.file_digest
+
+    def tracking_digest(fh, algo):
+        digest_calls.append(Path(fh.name).name)
+        return real_file_digest(fh, algo)
+
+    monkeypatch.setattr(cli.hashlib, "file_digest", tracking_digest)
+    assert cli._get_worktree_fingerprint() is not None
+    assert digest_calls == ["a.txt"]
+
+
+def test_get_worktree_fingerprint_disables_ext_diff_and_textconv(
+    tmp_path: Path, monkeypatch
+):
+    recorded = []
+
+    def fake_run(cmd, **kwargs):
+        recorded.append(cmd)
+        if cmd[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return SimpleNamespace(returncode=0, stdout=str(tmp_path).encode() + b"\n")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    assert cli._get_worktree_fingerprint() is not None
+
+    diff_cmds = [cmd for cmd in recorded if cmd[:2] == ["git", "diff"]]
+    assert diff_cmds == [
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary"],
+        ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary"],
+    ]

@@ -173,3 +173,31 @@ def test_init_config_handles_directory_broken_symlink_and_write_error(
     with pytest.raises(config.ConfigError) as exc_info:
         config.init_config(err_repo, force=True)
     assert "Не удалось записать" in str(exc_info.value)
+
+
+def test_init_config_force_unlinks_symlink_without_modifying_target(tmp_path: Path):
+    target_file = tmp_path / "external.toml"
+    target_file.write_text("KEEP = 1\n", encoding="utf-8")
+
+    live_repo = tmp_path / "live_repo"
+    live_repo.mkdir()
+    (live_repo / "uv.lock").write_text("", encoding="utf-8")
+    live_cfg = live_repo / config.CONFIG_FILENAME
+    live_cfg.symlink_to(target_file)
+
+    config.init_config(live_repo, force=True)
+    assert not live_cfg.is_symlink()
+    assert live_cfg.is_file()
+    assert 'test = "uv run pytest"' in live_cfg.read_text(encoding="utf-8")
+    assert target_file.read_text(encoding="utf-8") == "KEEP = 1\n"
+
+    broken_repo = tmp_path / "broken_repo"
+    broken_repo.mkdir()
+    missing_target = broken_repo / "missing.toml"
+    broken_cfg = broken_repo / config.CONFIG_FILENAME
+    broken_cfg.symlink_to(missing_target)
+
+    config.init_config(broken_repo, force=True)
+    assert not broken_cfg.is_symlink()
+    assert broken_cfg.is_file()
+    assert not missing_target.exists()
