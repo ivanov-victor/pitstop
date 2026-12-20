@@ -149,14 +149,17 @@ def _is_python_repo(repo_root: Path) -> bool:
     if any(p.is_file() for p in repo_root.glob("requirements*.txt")):
         return True
 
-    res = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py"],
-        cwd=repo_root,
-        text=True,
-        errors="replace",
-        capture_output=True,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+            cwd=repo_root,
+            text=True,
+            errors="replace",
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return any(p.is_file() for p in repo_root.glob("*.py"))
     if res.returncode == 0:
         return bool(res.stdout.strip())
     return any(p.is_file() for p in repo_root.glob("*.py"))
@@ -200,6 +203,11 @@ def init_config(repo_root: Path | None = None, *, force: bool = False) -> Path:
             f"Файл {CONFIG_FILENAME} уже существует ({cfg_path}). "
             "Используй 'pitstop init --force' для перезаписи."
         )
+    if not cfg_path.is_symlink() and cfg_path.is_dir():
+        raise ConfigError(
+            f"Не удалось перезаписать {cfg_path}: по этому пути находится директория."
+        )
+    template = render_init_template(root)
     if cfg_path.is_symlink():
         try:
             cfg_path.unlink()
@@ -207,12 +215,8 @@ def init_config(repo_root: Path | None = None, *, force: bool = False) -> Path:
             raise ConfigError(
                 f"Не удалось удалить симлинк {cfg_path}: {err}"
             ) from err
-    if cfg_path.is_dir():
-        raise ConfigError(
-            f"Не удалось перезаписать {cfg_path}: по этому пути находится директория."
-        )
     try:
-        cfg_path.write_text(render_init_template(root), encoding="utf-8")
+        cfg_path.write_text(template, encoding="utf-8")
     except OSError as err:
         raise ConfigError(f"Не удалось записать {cfg_path}: {err}") from err
     return cfg_path

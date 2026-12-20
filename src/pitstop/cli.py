@@ -1133,6 +1133,10 @@ def main() -> None:
         started_from=args.start_from,
     )
 
+    pre_resolved_agent: str | None = None
+    if "rebase" in active_stages and (args.agent or "review" in active_stages):
+        pre_resolved_agent = resolve_agent(args.agent)
+
     ran_rebase = False
     if "rebase" in active_stages:
         print("\n=== Стадия: rebase ===")
@@ -1151,7 +1155,11 @@ def main() -> None:
         sys.exit(f"\n❌ {err}")
     commands = config.commands if config is not None else None
 
-    agent = _resolve_run_agent(args, active_stages, max_fix, commands)
+    agent = (
+        pre_resolved_agent
+        if pre_resolved_agent is not None
+        else _resolve_run_agent(args, active_stages, max_fix, commands)
+    )
     report.agent = agent or ""
 
     started = False

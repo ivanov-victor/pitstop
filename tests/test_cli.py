@@ -1183,7 +1183,7 @@ def test_main_init_creates_and_respects_force(monkeypatch, tmp_path: Path, capsy
 @pytest.mark.parametrize(
     "argv",
     [
-        ["pitstop", "run", "--local"],
+        ["pitstop", "run", "--from", "lint", "--local"],
         ["pitstop", "run", "--from", "test", "--local"],
         ["pitstop", "run", "--from", "review", "--local"],
     ],
@@ -1206,6 +1206,32 @@ def test_main_fails_closed_when_config_missing_and_checks_may_run(
     msg = str(exc_info.value)
     assert ".pitstop.toml" in msg
     assert "pitstop init" in msg
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["pitstop", "run", "--local"],
+        ["pitstop", "run", "--skip", "lint,test,review", "--local", "--agent", "codex"],
+    ],
+)
+def test_main_validates_agent_before_rebase(monkeypatch, tmp_path: Path, argv: list[str]):
+    monkeypatch.delenv("PITSTOP_AGENT", raising=False)
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli,
+        "rebase_branch",
+        lambda base_branch: pytest.fail("rebase must not run when required agent is missing"),
+    )
+
+    with pytest.raises(SystemExit):
+        cli.main()
 
 
 def test_main_loads_config_after_rebase(monkeypatch, tmp_path: Path):

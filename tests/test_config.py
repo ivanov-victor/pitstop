@@ -201,3 +201,37 @@ def test_init_config_force_unlinks_symlink_without_modifying_target(tmp_path: Pa
     assert not broken_cfg.is_symlink()
     assert broken_cfg.is_file()
     assert not missing_target.exists()
+
+
+def test_is_python_repo_falls_back_when_git_missing(tmp_path: Path, monkeypatch):
+    (tmp_path / "app.py").write_text("print('hi')\n", encoding="utf-8")
+
+    def raise_missing(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(config.subprocess, "run", raise_missing)
+    tpl = config.render_init_template(tmp_path)
+    assert 'lint = "ruff check ."' in tpl
+    assert 'test = "pytest"' in tpl
+
+
+def test_init_config_preserves_symlink_if_template_render_fails(
+    tmp_path: Path, monkeypatch
+):
+    target_file = tmp_path / "external.toml"
+    target_file.write_text("KEEP = 1\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg_path = repo / config.CONFIG_FILENAME
+    cfg_path.symlink_to(target_file)
+
+    def boom(_root):
+        raise RuntimeError("render failed")
+
+    monkeypatch.setattr(config, "render_init_template", boom)
+    with pytest.raises(RuntimeError, match="render failed"):
+        config.init_config(repo, force=True)
+
+    assert cfg_path.is_symlink()
+    assert target_file.read_text(encoding="utf-8") == "KEEP = 1\n"
