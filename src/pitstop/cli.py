@@ -526,13 +526,18 @@ def run_with_fix(
     cmd: str, max_attempts: int = 2, agent: str | Sequence[str] = "agy"
 ) -> tuple[int, str]:
     """Запускает команду и при ошибке просит AI-агента исправить код, затем повторяет."""
-    chain = _normalize_agents(agent) or ("agy",)
+    chain = _normalize_agents(agent)
     returncode, output = run_capture(cmd)
     _check_non_fixable_exit(cmd, returncode, output)
 
     for attempt in range(1, max_attempts + 1):
         if returncode == 0:
             return attempt - 1, output
+        if not chain:
+            sys.exit(
+                "\n❌ Агент для автоисправления не найден — "
+                "проверь [agents] default в ~/.config/pitstop/config.toml или передай --agent."
+            )
         print(
             f"\n🔧 Попытка автоисправления {attempt}/{max_attempts} через {chain[0]}..."
         )
@@ -777,7 +782,9 @@ def ai_review(
     fix_agent: str | Sequence[str] | None = None,
 ) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
-    review_agents = _normalize_agents(agent) or ("agy",)
+    review_agents = _normalize_agents(agent)
+    if not review_agents:
+        sys.exit(f"\n❌ Не найден ни один AI-агент ({', '.join(AGENT_NAMES)}).")
     fix_agents = _normalize_agents(fix_agent) if fix_agent is not None else review_agents
     review_prompt = (
         "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
@@ -808,11 +815,18 @@ def ai_review(
         )
         print(review)
 
-        prompt_text = (
-            f"\nДальше? [y — продолжить / f — исправить через {fix_agents[0]} / N — стоп]: "
-            if max_fix_attempts > 0
-            else "\nДальше? [y — продолжить / N — стоп]: "
-        )
+        if max_fix_attempts > 0 and not fix_agents:
+            print(
+                "\n⚠️ Автоисправление (f) недоступно: "
+                "агент из [agents] default не найден в PATH."
+            )
+            prompt_text = "\nДальше? [y — продолжить / N — стоп]: "
+        elif max_fix_attempts > 0:
+            prompt_text = (
+                f"\nДальше? [y — продолжить / f — исправить через {fix_agents[0]} / N — стоп]: "
+            )
+        else:
+            prompt_text = "\nДальше? [y — продолжить / N — стоп]: "
         try:
             answer = input(prompt_text).strip().lower()
         except EOFError:
@@ -836,6 +850,11 @@ def ai_review(
             return
 
         if answer == "f" and max_fix_attempts > 0:
+            if not fix_agents:
+                sys.exit(
+                    "\n❌ Агент для исправлений не найден — "
+                    "проверь [agents] default в ~/.config/pitstop/config.toml или передай --agent."
+                )
             fix_rounds += 1
             fix_prompt = (
                 "По результатам код-ревью ниже исправь только реальные баги и риски "
@@ -1047,12 +1066,12 @@ def build_stages(
     review_agent: str | Sequence[str] | None = None,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
-    active_agents = _normalize_agents(agent) or ("agy",)
-    active_agent_arg = _collapse_agents(active_agents) or "agy"
+    active_agents = _normalize_agents(agent)
+    active_agent_arg: str | tuple[str, ...] = _collapse_agents(active_agents) or ()
     active_review_agents = (
         _normalize_agents(review_agent) if review_agent is not None else active_agents
     )
-    active_review_arg = _collapse_agents(active_review_agents) or active_agent_arg
+    active_review_arg: str | tuple[str, ...] = _collapse_agents(active_review_agents) or ()
     return [
         ("rebase", lambda: _run_rebase_stage(base_branch, report)),
         (
@@ -1150,13 +1169,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--agent",
         choices=AGENT_NAMES,
         default=None,
-        help="AI-агент: agy или codex (по умолчанию автоопределение)",
+        help="AI-агент для всех стадий запуска (по умолчанию из конфига или автоопределение)",
     )
     run_parser.add_argument(
         "--review-agent",
         choices=AGENT_NAMES,
         default=None,
-        help="AI-агент для стадии review: agy или codex",
+        help="AI-агент только для стадии review (переопределяет --agent и конфиг)",
     )
     run_parser.add_argument(
         "--pr-lang",
@@ -1255,7 +1274,7 @@ def _resolve_run_agents(
 
     if need_review or args.review_agent:
         review_agents = resolve_agent_chain(
-            args.review_agent,
+            args.review_agent or args.agent,
             env_var="PITSTOP_REVIEW_AGENT",
             priority=effective_review_prio,
             optional=False,
@@ -1346,12 +1365,11 @@ def main() -> None:
         started_from=args.start_from,
     )
 
-    pre_resolved_agents: tuple[tuple[str, ...], tuple[str, ...]] | None = None
     if "rebase" in pre_active_stages and (
         args.agent or args.review_agent or "review" in pre_active_stages
     ):
         pre_commands = pre_config.commands if pre_config is not None else None
-        pre_resolved_agents = _resolve_run_agents(
+        _resolve_run_agents(
             args, pre_active_stages, max_fix, pre_commands, user_agents
         )
 
@@ -1402,12 +1420,9 @@ def main() -> None:
         user_lang=user_config.pr.lang if user_config is not None else None,
     )
 
-    if pre_resolved_agents is not None:
-        default_agents, review_agents = pre_resolved_agents
-    else:
-        default_agents, review_agents = _resolve_run_agents(
-            args, active_stages, max_fix, commands, user_agents
-        )
+    default_agents, review_agents = _resolve_run_agents(
+        args, active_stages, max_fix, commands, user_agents
+    )
     report.agent = default_agents[0] if default_agents else (
         review_agents[0] if review_agents else ""
     )

@@ -1897,3 +1897,139 @@ def test_run_with_fix_fallback_only_when_worktree_unchanged(monkeypatch):
     with pytest.raises(subprocess.CalledProcessError):
         cli.run_with_fix("pytest", max_attempts=2, agent=("agy", "codex"))
     assert calls == ["agy"]
+
+
+def test_main_cli_agent_overrides_user_config_review_agent(monkeypatch, tmp_path: Path):
+    global_path = cli.get_user_config_path()
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text(
+        '[agents]\ndefault = ["agy", "codex"]\nreview = ["agy", "codex"]\n',
+        encoding="utf-8",
+    )
+    seen = {}
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda max_fix, base, agent, **kwargs: seen.update(
+            {"review_agent": agent, "fix_agent": kwargs.get("fix_agent")}
+        ),
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "review", "--skip", "lint,test", "--local", "--agent", "codex"],
+    )
+    cli.main()
+    assert seen["review_agent"] == "codex"
+    assert seen["fix_agent"] == "codex"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pitstop",
+            "run",
+            "--from",
+            "review",
+            "--skip",
+            "lint,test",
+            "--local",
+            "--agent",
+            "agy",
+            "--review-agent",
+            "codex",
+        ],
+    )
+    cli.main()
+    assert seen["review_agent"] == "codex"
+    assert seen["fix_agent"] == "agy"
+
+
+def test_main_recomputes_agents_after_rebase_changes_pipeline_skip(
+    monkeypatch, tmp_path: Path
+):
+    global_path = cli.get_user_config_path()
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text(
+        '[agents]\ndefault = ["agy"]\nreview = ["codex"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        '[commands]\nlint = "echo lint"\n[pipeline]\nskip = ["lint", "test"]\n',
+        encoding="utf-8",
+    )
+
+    def fake_rebase(base_branch):
+        (tmp_path / cli.CONFIG_FILENAME).write_text(
+            '[commands]\nlint = "echo lint"\ntest = "echo test"\n',
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--local"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "rebase_branch", fake_rebase)
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda *args, **kwargs: pytest.fail("lint must not run without required default agent"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "agy" in str(exc_info.value)
+
+
+def test_build_stages_and_ai_review_do_not_fallback_to_agy_when_default_missing(
+    monkeypatch, capsys
+):
+    captured = {}
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda max_fix, base, agent, **kwargs: captured.update(
+            {"review_agent": agent, "fix_agent": kwargs.get("fix_agent")}
+        ),
+    )
+    dict(cli.build_stages(2, "main", None, review_agent="codex"))["review"]()
+    assert captured == {"review_agent": "codex", "fix_agent": ()}
+
+    monkeypatch.undo()
+    prompts = []
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x"
+    )
+    monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: "Review note")
+    monkeypatch.setattr("builtins.input", lambda p: prompts.append(p) or "f")
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.ai_review(max_fix_attempts=2, agent="codex", fix_agent=())
+
+    assert "Агент для исправлений не найден" in str(exc_info.value)
+    assert "agy" not in prompts[0]
+    assert "f —" not in prompts[0]
+    assert "Автоисправление (f) недоступно" in capsys.readouterr().out
+
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: (1, "boom"))
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda *args, **kwargs: pytest.fail("run_agent must not run with empty agent"),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("pytest", max_attempts=1, agent=())
+    assert "Агент для автоисправления не найден" in str(exc_info.value)

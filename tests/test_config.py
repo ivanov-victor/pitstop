@@ -71,6 +71,22 @@ def test_load_config_rejects_boolean_command_values_with_skip_hint(
     assert "[pipeline] skip" in str(exc_info.value)
 
 
+@pytest.mark.parametrize("raw", ["lint_fix = false", 'lint_fix = ""'])
+def test_load_config_lint_fix_error_suggests_removing_key_not_skip(
+    tmp_path: Path, raw: str
+):
+    (tmp_path / config.CONFIG_FILENAME).write_text(
+        f'[commands]\nlint = "ruff check ."\n{raw}\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(config.ConfigError) as exc_info:
+        config.load_config(tmp_path)
+    msg = str(exc_info.value)
+    assert "удали этот ключ" in msg
+    assert 'skip = ["lint_fix"]' not in msg
+
+
 def test_load_config_missing_required_vs_optional(tmp_path: Path):
     assert config.load_config(tmp_path, required=False) is None
 

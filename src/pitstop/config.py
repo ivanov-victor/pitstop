@@ -101,19 +101,26 @@ def get_user_config_path() -> Path:
     return base / USER_CONFIG_RELPATH
 
 
+def _command_disable_hint(key: str) -> str:
+    """Возвращает подсказку по отключению команды в [commands]."""
+    if key == "lint_fix":
+        return "удали этот ключ, если команда автофикса не нужна"
+    return f'для отключения этапа используй [pipeline] skip = ["{key}"]'
+
+
 def _parse_command_value(key: str, raw: object) -> str:
     """Валидирует одно значение из секции [commands] (непустая строка)."""
     if isinstance(raw, bool):
         raise ConfigError(
             f"Значение commands.{key} в {CONFIG_FILENAME} должно быть строкой "
-            f'(для отключения этапа используй [pipeline] skip = ["{key}"]).'
+            f"({_command_disable_hint(key)})."
         )
     if isinstance(raw, str):
         cleaned = raw.strip()
         if not cleaned:
             raise ConfigError(
                 f"Значение commands.{key} в {CONFIG_FILENAME} не может быть пустой строкой "
-                f'(для отключения этапа используй [pipeline] skip = ["{key}"]).'
+                f"({_command_disable_hint(key)})."
             )
         return cleaned
     raise ConfigError(
