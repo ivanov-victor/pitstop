@@ -165,12 +165,13 @@ def test_render_init_template_detects_project_type_and_parses(tmp_path: Path):
     assert "= false" not in other_tpl
     assert "Default:" not in other_tpl
     assert '\n[pr]\n# lang = "en"\n' in other_tpl
-    assert "[pipeline]\nskip = [\"lint\", \"test\"]" in other_tpl
+    assert '\n[pipeline]\n# skip = ["rebase", "review"]\n' in other_tpl
     assert "npm run lint" in other_tpl
     (other_dir / config.CONFIG_FILENAME).write_text(other_tpl, encoding="utf-8")
     loaded_other = config.load_config(other_dir)
     assert loaded_other is not None
-    assert loaded_other.pipeline.skip == frozenset({"lint", "test"})
+    assert loaded_other.pipeline.skip == frozenset()
+    assert loaded_other.commands == config.CommandsConfig()
 
 
 def test_init_config_refuses_overwrite_without_force(tmp_path: Path):

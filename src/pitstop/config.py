@@ -438,7 +438,7 @@ def render_init_template(repo_root: Path) -> str:
         "# Stages: rebase, lint, test, review, push, pr\n"
         "# One-off skip via CLI: pitstop run --skip rebase,review\n"
         "[pipeline]\n"
-        'skip = ["lint", "test"]\n'
+        '# skip = ["rebase", "review"]\n'
     )
 
 
