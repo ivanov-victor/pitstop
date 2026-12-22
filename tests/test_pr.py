@@ -11,10 +11,13 @@ from pitstop import pr
 def test_resolve_pr_lang_priority_and_validation(monkeypatch):
     monkeypatch.delenv("PITSTOP_PR_LANG", raising=False)
     assert pr.resolve_pr_lang(None) == "en"
+    assert pr.resolve_pr_lang(None, user_lang="ru") == "ru"
+    assert pr.resolve_pr_lang(None, repo_lang="en", user_lang="ru") == "en"
+    assert pr.resolve_pr_lang(None, repo_lang="ru", user_lang="en") == "ru"
 
     monkeypatch.setenv("PITSTOP_PR_LANG", "ru")
-    assert pr.resolve_pr_lang(None) == "ru"
-    assert pr.resolve_pr_lang("en") == "en"
+    assert pr.resolve_pr_lang(None, repo_lang="en", user_lang="en") == "ru"
+    assert pr.resolve_pr_lang("en", repo_lang="ru", user_lang="ru") == "en"
 
     with pytest.raises(SystemExit):
         pr.resolve_pr_lang("fr")
@@ -117,7 +120,6 @@ def test_render_verification_section_en_and_ru():
         base_branch="main",
         head_branch="feat/pr",
         head_sha="abc1234",
-        agent="codex",
     )
     report.record(pr.StageRecord("rebase", "passed", command="git rebase origin/main"))
     report.record(
@@ -435,3 +437,50 @@ def test_render_verification_section_localizes_skip_and_disabled_summaries():
     section_en = pr.render_verification_section(report, lang="en")
     assert "skipped via --skip" in section_en
     assert "disabled in .pitstop.toml" in section_en
+
+
+def test_draft_pr_falls_back_across_agent_priority_list(capsys):
+    report = pr.PipelineReport(base_branch="main", head_branch="feat/x", head_sha="abc1234")
+    git_ctx = {
+        "head_branch": "feat/x",
+        "head_sha": "abc1234",
+        "commits": "- abc1234 feat: fallback",
+        "diff_stat": " src/pitstop/cli.py | 4 ++++",
+        "diff": "diff --git a/src/pitstop/cli.py b/src/pitstop/cli.py\n+x = 1",
+    }
+    called_agents = []
+
+    def fail_first_then_succeed(prompt, *, agent, **kw):
+        called_agents.append(agent)
+        if agent == "codex":
+            raise subprocess.CalledProcessError(1, ["codex"])
+        return json.dumps(
+            {"title": "feat: from agy", "summary": "- Recovered via fallback", "risks": ""}
+        )
+
+    draft = pr.draft_pr(
+        report,
+        agent=("codex", "agy"),
+        lang="en",
+        run_agent_fn=fail_first_then_succeed,
+        git_ctx=git_ctx,
+    )
+    assert called_agents == ["codex", "agy"]
+    assert draft.used_fallback is False
+    assert draft.title == "feat: from agy"
+    assert "переключаюсь на 'agy'" in capsys.readouterr().out
+
+    def bad_json_then_timeout(prompt, *, agent, **kw):
+        if agent == "codex":
+            return "not json"
+        raise subprocess.TimeoutExpired(["agy"], 330)
+
+    fallback = pr.draft_pr(
+        report,
+        agent=("codex", "agy"),
+        lang="en",
+        run_agent_fn=bad_json_then_timeout,
+        git_ctx=git_ctx,
+    )
+    assert fallback.used_fallback is True
+    assert "таймаут" in fallback.fallback_reason

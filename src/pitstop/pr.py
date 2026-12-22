@@ -7,12 +7,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-PR_LANGS = ("en", "ru")
-DEFAULT_PR_LANG = "en"
+from pitstop.config import DEFAULT_PR_LANG, PR_LANGS
+
 MAX_DIFF_CHARS_FOR_PR = 60_000
 MAX_COMMITS_FOR_PR = 50
 FORGED_HEADINGS = frozenset(
@@ -59,7 +59,6 @@ class PipelineReport:
     base_branch: str
     head_branch: str = ""
     head_sha: str = ""
-    agent: str = ""
     started_from: str = "rebase"
     stages: list[StageRecord] = field(default_factory=list)
 
@@ -89,9 +88,20 @@ class PRDraft:
     fallback_reason: str = ""
 
 
-def resolve_pr_lang(requested: str | None) -> str:
-    """Определяет язык описания PR: --pr-lang > PITSTOP_PR_LANG > DEFAULT_PR_LANG."""
-    raw = requested or os.environ.get("PITSTOP_PR_LANG") or DEFAULT_PR_LANG
+def resolve_pr_lang(
+    requested: str | None,
+    *,
+    repo_lang: str | None = None,
+    user_lang: str | None = None,
+) -> str:
+    """Определяет язык описания PR: --pr-lang > PITSTOP_PR_LANG > .pitstop.toml > user config > en."""
+    raw = (
+        requested
+        or os.environ.get("PITSTOP_PR_LANG")
+        or repo_lang
+        or user_lang
+        or DEFAULT_PR_LANG
+    )
     lang = raw.strip().lower()
     if lang not in PR_LANGS:
         sys.exit(
@@ -488,22 +498,32 @@ def _format_system_exit_reason(err: SystemExit, agent: str) -> str:
     return f"агент '{agent}' завершился досрочно"
 
 
+def _normalize_pr_agents(agent: str | Sequence[str] | None) -> list[str]:
+    """Приводит описание агентов к списку строк."""
+    if not agent:
+        return []
+    if isinstance(agent, str):
+        return [agent]
+    return [str(item) for item in agent if item]
+
+
 def draft_pr(
     report: PipelineReport,
     *,
-    agent: str | None,
+    agent: str | Sequence[str] | None,
     lang: str,
     run_agent_fn: Callable[..., str],
     git_ctx: dict[str, str],
     truncate_fn: Callable[..., str] | None = None,
 ) -> PRDraft:
-    """Генерирует черновик PR через AI-агента или откатывается на детерминированный fallback."""
+    """Генерирует черновик PR через AI-агента (с fallback по списку) или детерминированный fallback."""
     commits = git_ctx.get("commits", "")
     diff_stat = git_ctx.get("diff_stat", "")
     diff = git_ctx.get("diff", "")
     head_branch = git_ctx.get("head_branch") or report.head_branch
 
-    if not agent:
+    agents = _normalize_pr_agents(agent)
+    if not agents:
         return build_fallback_draft(
             commits,
             diff_stat,
@@ -522,65 +542,54 @@ def draft_pr(
         truncate_fn=truncate_fn,
     )
 
-    try:
-        raw = run_agent_fn(
-            prompt,
-            agent=agent,
-            allow_edits=False,
-            capture=True,
-            json_schema=PR_RESPONSE_SCHEMA,
-        )
-    except subprocess.TimeoutExpired:
-        return build_fallback_draft(
-            commits, diff_stat, report, lang=lang, reason=f"таймаут агента '{agent}'"
-        )
-    except SystemExit as err:
-        return build_fallback_draft(
-            commits,
-            diff_stat,
-            report,
-            lang=lang,
-            reason=_format_system_exit_reason(err, agent),
-        )
-    except subprocess.CalledProcessError as err:
-        return build_fallback_draft(
-            commits,
-            diff_stat,
-            report,
-            lang=lang,
-            reason=f"агент '{agent}' завершился с кодом {err.returncode}",
-        )
-    except ValueError as err:
-        return build_fallback_draft(
-            commits,
-            diff_stat,
-            report,
-            lang=lang,
-            reason=str(err) or f"ошибка запуска агента '{agent}'",
-        )
+    last_reason = ""
+    for idx, candidate in enumerate(agents):
+        reason = ""
+        raw = ""
+        try:
+            raw = run_agent_fn(
+                prompt,
+                agent=candidate,
+                allow_edits=False,
+                capture=True,
+                json_schema=PR_RESPONSE_SCHEMA,
+            )
+        except subprocess.TimeoutExpired:
+            reason = f"таймаут агента '{candidate}'"
+        except SystemExit as err:
+            reason = _format_system_exit_reason(err, candidate)
+        except subprocess.CalledProcessError as err:
+            reason = f"агент '{candidate}' завершился с кодом {err.returncode}"
+        except (ValueError, OSError) as err:
+            reason = str(err) or f"ошибка запуска агента '{candidate}'"
 
-    parsed = parse_pr_agent_response(raw)
-    if parsed is None:
-        return build_fallback_draft(
-            commits,
-            diff_stat,
-            report,
-            lang=lang,
-            reason="агент вернул невалидный JSON",
-        )
+        if not reason:
+            parsed = parse_pr_agent_response(raw)
+            if parsed is None:
+                reason = "агент вернул невалидный JSON"
+            else:
+                title, summary, risks = parsed
+                clean_summary = strip_forged_sections(summary)
+                if not clean_summary:
+                    reason = "summary оказался пустым после очистки служебных секций"
+                else:
+                    body = assemble_pr_body(clean_summary, risks, report, lang=lang)
+                    return PRDraft(title=title, body=body, used_fallback=False)
 
-    title, summary, risks = parsed
-    clean_summary = strip_forged_sections(summary)
-    if not clean_summary:
-        return build_fallback_draft(
-            commits,
-            diff_stat,
-            report,
-            lang=lang,
-            reason="summary оказался пустым после очистки служебных секций",
-        )
-    body = assemble_pr_body(clean_summary, risks, report, lang=lang)
-    return PRDraft(title=title, body=body, used_fallback=False)
+        last_reason = reason
+        if idx + 1 < len(agents):
+            print(
+                f"\n⚠️ Агент '{candidate}' не смог сформировать PR ({reason}) — "
+                f"переключаюсь на '{agents[idx + 1]}'..."
+            )
+
+    return build_fallback_draft(
+        commits,
+        diff_stat,
+        report,
+        lang=lang,
+        reason=last_reason,
+    )
 
 
 def format_pr_preview(draft: PRDraft) -> str:

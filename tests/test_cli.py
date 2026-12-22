@@ -898,6 +898,11 @@ def test_main_from_pr_with_preview_resolves_agent_and_skips_push(monkeypatch):
     monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
     monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
     monkeypatch.setattr(
+        cli.shutil,
+        "which",
+        lambda name: f"/bin/{name}" if name == "codex" else None,
+    )
+    monkeypatch.setattr(
         cli,
         "resolve_agent",
         lambda requested: resolved_agents.append(requested) or "codex",
@@ -1197,9 +1202,11 @@ def test_main_init_creates_and_respects_force(monkeypatch, tmp_path: Path, capsy
     cli.main()
     cfg_path = tmp_path / cli.CONFIG_FILENAME
     assert cfg_path.is_file()
-    assert "Создан" in capsys.readouterr().out
+    init_out = capsys.readouterr().out
+    assert "Создан" in init_out
+    assert "pitstop init --global" in init_out
 
-    cfg_path.write_text("[commands]\nlint = false\n", encoding="utf-8")
+    cfg_path.write_text('[pipeline]\nskip = ["lint"]\n', encoding="utf-8")
     with pytest.raises(SystemExit) as exc_info:
         cli.main()
     assert "--force" in str(exc_info.value)
@@ -1207,6 +1214,36 @@ def test_main_init_creates_and_respects_force(monkeypatch, tmp_path: Path, capsy
     monkeypatch.setattr(sys, "argv", ["pitstop", "init", "--force"])
     cli.main()
     assert 'lint = "uv run ruff check ."' in cfg_path.read_text(encoding="utf-8")
+
+
+def test_main_init_global_creates_outside_git_repo_and_hides_hint(
+    monkeypatch, tmp_path: Path, capsys
+):
+    monkeypatch.setattr(
+        cli,
+        "get_repo_root",
+        lambda: pytest.fail("init --global must not require a git repo"),
+    )
+    monkeypatch.setattr(sys, "argv", ["pitstop", "init", "--global"])
+    cli.main()
+    global_path = cli.get_user_config_path()
+    assert global_path.is_file()
+    assert "Создан" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "--global --force" in str(exc_info.value)
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "init", "--global", "--force"])
+    cli.main()
+    assert '# review = ["codex", "agy"]' in global_path.read_text(encoding="utf-8")
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    monkeypatch.setattr(cli, "get_repo_root", lambda: repo_dir)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "init"])
+    cli.main()
+    assert "pitstop init --global" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1355,7 +1392,9 @@ def test_main_uses_configured_commands_and_handles_disabled_and_skip(
         "[commands]\n"
         'lint = "custom-lint"\n'
         'lint_fix = "custom-lint --fix"\n'
-        "test = false\n",
+        "\n"
+        "[pipeline]\n"
+        'skip = ["test"]\n',
         encoding="utf-8",
     )
     run_cmds = []
@@ -1583,3 +1622,422 @@ def test_get_worktree_fingerprint_disables_ext_diff_and_textconv(
         ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary"],
         ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary"],
     ]
+
+
+def test_main_pipeline_skip_skips_rebase_and_combines_with_cli_skip(
+    monkeypatch, tmp_path: Path
+):
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        "[commands]\n"
+        'lint = "echo lint"\n'
+        'test = "echo test"\n'
+        "\n"
+        "[pipeline]\n"
+        'skip = ["rebase", "review"]\n',
+        encoding="utf-8",
+    )
+    captured_reports = []
+    run_cmds = []
+
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "--skip", "test", "--pr-preview", "--no-fix"]
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        cli,
+        "rebase_branch",
+        lambda base_branch: pytest.fail("rebase must be skipped via [pipeline] skip"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: run_cmds.append(cmd) or (0, "ok"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_pr",
+        lambda base_branch, agent, report, **kwargs: captured_reports.append(report),
+    )
+
+    cli.main()
+    assert run_cmds == ["echo lint"]
+    report = captured_reports[0]
+    assert report.get("rebase").status == "skipped"
+    assert report.get("rebase").summary == "disabled in .pitstop.toml"
+    assert report.get("test").status == "skipped"
+    assert report.get("test").summary == "skipped via --skip"
+    assert report.get("review").status == "skipped"
+    assert report.get("review").summary == "disabled in .pitstop.toml"
+
+
+def test_main_pr_lang_precedence_with_repo_and_user_configs(
+    monkeypatch, tmp_path: Path
+):
+    global_path = cli.get_user_config_path()
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text('[pr]\nlang = "ru"\n', encoding="utf-8")
+
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+
+    seen_langs = []
+    monkeypatch.setattr(
+        cli,
+        "create_pr",
+        lambda base_branch, agent, report, *, pr_lang, preview_only: seen_langs.append(
+            pr_lang
+        ),
+    )
+
+    # User config applies when repo config has no [pr]
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "pr", "--pr-preview"])
+    cli.main()
+
+    # Repo config overrides user config
+    (tmp_path / cli.CONFIG_FILENAME).write_text('[pr]\nlang = "en"\n', encoding="utf-8")
+    cli.main()
+
+    # Env overrides repo config
+    monkeypatch.setenv("PITSTOP_PR_LANG", "ru")
+    cli.main()
+
+    # CLI overrides env
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "pr", "--pr-preview", "--pr-lang", "en"],
+    )
+    cli.main()
+
+    assert seen_langs == ["ru", "en", "ru", "en"]
+
+
+def test_main_cross_agent_review_and_default_from_user_config(
+    monkeypatch, tmp_path: Path
+):
+    global_path = cli.get_user_config_path()
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text(
+        "[agents]\n"
+        'default = ["agy", "codex"]\n'
+        'review = ["codex", "agy"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        '[commands]\nlint = "echo lint"\n[pipeline]\nskip = ["rebase", "test"]\n',
+        encoding="utf-8",
+    )
+    recorded = {}
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--pr-preview"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: recorded.setdefault("lint_agent", agent)
+        and (0, "ok"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda max_fix, base, agent, **kwargs: recorded.update(
+            {"review_agent": agent, "fix_agent": kwargs.get("fix_agent")}
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_pr",
+        lambda base, agent, report, **kwargs: recorded.update({"pr_agent": agent}),
+    )
+
+    cli.main()
+    assert recorded["lint_agent"] == ("agy", "codex")
+    assert recorded["review_agent"] == ("codex", "agy")
+    assert recorded["fix_agent"] == ("agy", "codex")
+    assert recorded["pr_agent"] == ("agy", "codex")
+
+
+def test_main_explicit_review_agent_and_env_override_without_fallback(
+    monkeypatch, tmp_path: Path
+):
+    global_path = cli.get_user_config_path()
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text(
+        '[agents]\ndefault = ["agy", "codex"]\nreview = ["codex", "agy"]\n',
+        encoding="utf-8",
+    )
+    seen = {}
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda max_fix, base, agent, **kwargs: seen.update(
+            {"review_agent": agent, "fix_agent": kwargs.get("fix_agent")}
+        ),
+    )
+
+    monkeypatch.setenv("PITSTOP_REVIEW_AGENT", "agy")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "review", "--skip", "lint,test", "--local"],
+    )
+    cli.main()
+    assert seen["review_agent"] == "agy"
+    assert seen["fix_agent"] == ("agy", "codex")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pitstop",
+            "run",
+            "--from",
+            "review",
+            "--skip",
+            "lint,test",
+            "--local",
+            "--agent",
+            "agy",
+            "--review-agent",
+            "codex",
+        ],
+    )
+    cli.main()
+    assert seen["review_agent"] == "codex"
+    assert seen["fix_agent"] == "agy"
+
+
+def test_ai_review_falls_back_on_error_and_empty_response(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x"
+    )
+
+    def fake_agent(prompt, *, agent, allow_edits=False, capture=False):
+        calls.append(agent)
+        if agent == "codex":
+            raise subprocess.CalledProcessError(1, ["codex"])
+        return "Looks good from agy"
+
+    monkeypatch.setattr(cli, "run_agent", fake_agent)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    cli.ai_review(agent=("codex", "agy"))
+    assert calls == ["codex", "agy"]
+    assert "переключаюсь на 'agy'" in capsys.readouterr().out
+
+    calls.clear()
+
+    def empty_then_ok(prompt, *, agent, allow_edits=False, capture=False):
+        calls.append(agent)
+        return "   " if agent == "codex" else "Valid review"
+
+    monkeypatch.setattr(cli, "run_agent", empty_then_ok)
+    cli.ai_review(agent=("codex", "agy"))
+    assert calls == ["codex", "agy"]
+    assert "пустой ответ" in capsys.readouterr().out
+
+
+def test_run_with_fix_fallback_only_when_worktree_unchanged(monkeypatch):
+    # Case 1: failed agent did not edit files -> fallback succeeds
+    capture_outcomes = iter([(1, "err"), (0, "ok")])
+    calls = []
+
+    def fail_no_edit(prompt, *, agent, allow_edits=False, **kwargs):
+        calls.append(agent)
+        if agent == "agy":
+            raise subprocess.TimeoutExpired(["agy"], 330)
+        return ""
+
+    fp_seq = iter(["s0", "s0", "s0", "s1"])
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: next(capture_outcomes))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fp_seq))
+    monkeypatch.setattr(cli, "run_agent", fail_no_edit)
+
+    attempts, _ = cli.run_with_fix("pytest", max_attempts=2, agent=("agy", "codex"))
+    assert attempts == 1
+    assert calls == ["agy", "codex"]
+
+    # Case 2: failed agent already modified files -> must NOT switch to fallback
+    calls.clear()
+    fp_dirty = iter(["before", "before", "after-dirty"])
+
+    def fail_after_edit(prompt, *, agent, allow_edits=False, **kwargs):
+        calls.append(agent)
+        raise subprocess.CalledProcessError(1, [agent])
+
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: (1, "err"))
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fp_dirty))
+    monkeypatch.setattr(cli, "run_agent", fail_after_edit)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        cli.run_with_fix("pytest", max_attempts=2, agent=("agy", "codex"))
+    assert calls == ["agy"]
+
+
+def test_main_cli_agent_overrides_user_config_review_agent(monkeypatch, tmp_path: Path):
+    global_path = cli.get_user_config_path()
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text(
+        '[agents]\ndefault = ["agy", "codex"]\nreview = ["agy", "codex"]\n',
+        encoding="utf-8",
+    )
+    seen = {}
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda max_fix, base, agent, **kwargs: seen.update(
+            {"review_agent": agent, "fix_agent": kwargs.get("fix_agent")}
+        ),
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "review", "--skip", "lint,test", "--local", "--agent", "codex"],
+    )
+    cli.main()
+    assert seen["review_agent"] == "codex"
+    assert seen["fix_agent"] == "codex"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pitstop",
+            "run",
+            "--from",
+            "review",
+            "--skip",
+            "lint,test",
+            "--local",
+            "--agent",
+            "agy",
+            "--review-agent",
+            "codex",
+        ],
+    )
+    cli.main()
+    assert seen["review_agent"] == "codex"
+    assert seen["fix_agent"] == "agy"
+
+
+def test_main_recomputes_agents_after_rebase_changes_pipeline_skip(
+    monkeypatch, tmp_path: Path
+):
+    global_path = cli.get_user_config_path()
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text(
+        '[agents]\ndefault = ["agy"]\nreview = ["codex"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        '[commands]\nlint = "echo lint"\n[pipeline]\nskip = ["lint", "test"]\n',
+        encoding="utf-8",
+    )
+
+    def fake_rebase(base_branch):
+        (tmp_path / cli.CONFIG_FILENAME).write_text(
+            '[commands]\nlint = "echo lint"\ntest = "echo test"\n',
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--local"])
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "rebase_branch", fake_rebase)
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda *args, **kwargs: pytest.fail("lint must not run without required default agent"),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "agy" in str(exc_info.value)
+
+
+def test_build_stages_and_ai_review_do_not_fallback_to_agy_when_default_missing(
+    monkeypatch, capsys
+):
+    captured = {}
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda max_fix, base, agent, **kwargs: captured.update(
+            {"review_agent": agent, "fix_agent": kwargs.get("fix_agent")}
+        ),
+    )
+    dict(cli.build_stages(2, "main", None, review_agent="codex"))["review"]()
+    assert captured == {"review_agent": "codex", "fix_agent": ()}
+
+    monkeypatch.undo()
+    prompts = []
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x"
+    )
+    monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: "Review note")
+    monkeypatch.setattr("builtins.input", lambda p: prompts.append(p) or "f")
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.ai_review(max_fix_attempts=2, agent="codex", fix_agent=())
+
+    assert "Агент для исправлений не найден" in str(exc_info.value)
+    assert "agy" not in prompts[0]
+    assert "f —" not in prompts[0]
+    assert "Автоисправление (f) недоступно" in capsys.readouterr().out
+
+    monkeypatch.setattr(cli, "run_capture", lambda cmd: (1, "boom"))
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda *args, **kwargs: pytest.fail("run_agent must not run with empty agent"),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run_with_fix("pytest", max_attempts=1, agent=())
+    assert "Агент для автоисправления не найден" in str(exc_info.value)
+
+
+def test_resolve_agent_chain_only_enables_fallback_with_explicit_priority(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+
+    assert cli.resolve_agent_chain(None) == ("agy",)
+    assert cli.resolve_agent_chain(None, priority=("agy", "codex")) == ("agy", "codex")
+    assert cli.resolve_agent_chain(None, priority=("codex", "agy")) == ("codex", "agy")
