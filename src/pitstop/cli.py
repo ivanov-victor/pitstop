@@ -7,20 +7,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from pitstop.config import (
+    AGENT_NAMES,
     CONFIG_FILENAME,
-    CommandsConfig,
-    ConfigError,
-    init_config,
-    load_config,
-)
-from pitstop.pr import (
     DEFAULT_PR_LANG,
     PR_LANGS,
+    STAGE_NAMES,
+    CommandsConfig,
+    ConfigError,
+    get_user_config_path,
+    init_config,
+    init_user_config,
+    load_config,
+    load_user_config,
+)
+from pitstop.pr import (
     PRE_PR_STAGES,
     PipelineReport,
     StageRecord,
@@ -36,9 +41,7 @@ LINT_CHECK_CMD = "ruff check ."
 LINT_FIX_CMD = "ruff check --fix ."
 TEST_CMD = "pytest"
 MAX_UNTRACKED_HASH_BYTES = 50 * 1024 * 1024
-STAGE_NAMES = ("rebase", "lint", "test", "review", "push", "pr")
 PROTECTED_BRANCHES = ("main", "master")
-AGENT_NAMES = ("agy", "codex")
 MAX_CONTEXT_CHARS = 100_000
 AGENT_TIMEOUT_SECONDS = 330
 AGY_PRINT_TIMEOUT = "5m"
@@ -159,6 +162,58 @@ def resolve_optional_agent(requested: str | None) -> str | None:
         return resolve_agent(None)
     except SystemExit:
         return None
+
+
+def _normalize_agents(agent: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Приводит описание агента(ов) к кортежу имён."""
+    if not agent:
+        return ()
+    if isinstance(agent, str):
+        return (agent,)
+    return tuple(str(item) for item in agent if item)
+
+
+def _collapse_agents(agents: tuple[str, ...]) -> str | tuple[str, ...] | None:
+    """Компактно представляет цепочку агентов (None / str / tuple)."""
+    if not agents:
+        return None
+    if len(agents) == 1:
+        return agents[0]
+    return agents
+
+
+def resolve_agent_chain(
+    requested: str | None,
+    *,
+    env_var: str = "PITSTOP_AGENT",
+    priority: Sequence[str] | None = None,
+    optional: bool = False,
+) -> tuple[str, ...]:
+    """Возвращает упорядоченную цепочку доступных AI-агентов для запуска с fallback."""
+    if requested:
+        return (resolve_agent(requested),)
+    env_val = os.environ.get(env_var)
+    if env_val:
+        return (resolve_agent(env_val),)
+    if env_var != "PITSTOP_AGENT":
+        fallback_env = os.environ.get("PITSTOP_AGENT")
+        if fallback_env:
+            return (resolve_agent(fallback_env),)
+    if priority:
+        found = tuple(dict.fromkeys(name for name in priority if shutil.which(name)))
+        if found:
+            return found
+        if optional:
+            return ()
+        sys.exit(f"\n❌ Не найден ни один AI-агент ({', '.join(priority)}).")
+
+    first = resolve_optional_agent(None) if optional else resolve_agent(None)
+    if first is None:
+        return ()
+    rest = tuple(
+        name for name in AGENT_NAMES if name != first and shutil.which(name)
+    )
+    return (first, *rest)
 
 
 def _run_agy(
@@ -299,6 +354,61 @@ def run_agent(
     raise ValueError(f"Unsupported agent: {agent}")
 
 
+def run_agent_with_fallback(
+    prompt: str,
+    *,
+    agents: str | Sequence[str],
+    allow_edits: bool = False,
+    capture: bool = False,
+    json_schema: dict[str, object] | None = None,
+    require_non_empty: bool = False,
+) -> tuple[str, str]:
+    """Запускает AI-агента с автоматическим переключением на следующего из списка при сбое."""
+    chain = _normalize_agents(agents)
+    if not chain:
+        sys.exit(f"\n❌ Не найден ни один AI-агент ({', '.join(AGENT_NAMES)}).")
+
+    for idx, candidate in enumerate(chain):
+        has_next = idx + 1 < len(chain)
+        fp_before = _get_worktree_fingerprint() if (allow_edits and has_next) else None
+        call_kwargs: dict[str, object] = {
+            "agent": candidate,
+            "allow_edits": allow_edits,
+            "capture": capture,
+        }
+        if json_schema is not None:
+            call_kwargs["json_schema"] = json_schema
+        try:
+            output = run_agent(prompt, **call_kwargs)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, SystemExit, OSError):
+            if not has_next:
+                raise
+            if allow_edits:
+                fp_after = _get_worktree_fingerprint()
+                if fp_before is None or fp_after is None or fp_after != fp_before:
+                    raise
+            print(
+                f"\n⚠️ Агент '{candidate}' недоступен или завершился с ошибкой — "
+                f"переключаюсь на '{chain[idx + 1]}'..."
+            )
+            continue
+
+        if require_non_empty and not output.strip():
+            if has_next:
+                print(
+                    f"\n⚠️ Агент '{candidate}' вернул пустой ответ — "
+                    f"переключаюсь на '{chain[idx + 1]}'..."
+                )
+                continue
+            sys.exit(
+                f"\n❌ Агент '{candidate}' вернул пустой ответ "
+                "(возможно, изменился формат вывода или произошёл сбой)."
+            )
+        return candidate, output
+
+    raise RuntimeError("Unreachable fallback loop state")
+
+
 def _check_non_fixable_exit(cmd: str, returncode: int, output: str = "") -> None:
     """Останавливает пайплайн без вызова AI при ошибках запуска самой команды (126/127 или uv spawn)."""
     if returncode == 127:
@@ -413,16 +523,19 @@ def _get_worktree_fingerprint() -> str | None:
 
 
 def run_with_fix(
-    cmd: str, max_attempts: int = 2, agent: str = "agy"
+    cmd: str, max_attempts: int = 2, agent: str | Sequence[str] = "agy"
 ) -> tuple[int, str]:
     """Запускает команду и при ошибке просит AI-агента исправить код, затем повторяет."""
+    chain = _normalize_agents(agent) or ("agy",)
     returncode, output = run_capture(cmd)
     _check_non_fixable_exit(cmd, returncode, output)
 
     for attempt in range(1, max_attempts + 1):
         if returncode == 0:
             return attempt - 1, output
-        print(f"\n🔧 Попытка автоисправления {attempt}/{max_attempts} через {agent}...")
+        print(
+            f"\n🔧 Попытка автоисправления {attempt}/{max_attempts} через {chain[0]}..."
+        )
         truncated = truncate_text(output, keep_tail=True)
         fix_prompt = (
             f"Команда `{cmd}` завершилась с ошибкой:\n\n"
@@ -431,11 +544,13 @@ def run_with_fix(
             "Не запускай shell-команды самостоятельно — pitstop перезапустит проверку сразу после твоих правок."
         )
         before = _get_worktree_fingerprint()
-        run_agent(fix_prompt, agent=agent, allow_edits=True)
+        used_agent, _ = run_agent_with_fallback(
+            fix_prompt, agents=chain, allow_edits=True
+        )
         after = _get_worktree_fingerprint()
         if before is not None and after == before:
             sys.exit(
-                f"\n❌ Агент '{agent}' не внёс правок в файлы — "
+                f"\n❌ Агент '{used_agent}' не внёс правок в файлы — "
                 f"повторный запуск '{cmd}' не имеет смысла."
             )
         returncode, output = run_capture(cmd)
@@ -454,7 +569,7 @@ def _run_checked_stage(
     name: str,
     cmd: str,
     max_fix_attempts: int,
-    agent: str,
+    agent: str | Sequence[str],
     report: PipelineReport | None = None,
 ) -> None:
     """Запускает проверку через run_with_fix и фиксирует результат в PipelineReport."""
@@ -480,12 +595,12 @@ def _run_checked_stage(
 
 def _run_lint_stage(
     max_fix_attempts: int,
-    agent: str,
+    agent: str | Sequence[str],
     report: PipelineReport | None = None,
     *,
     commands: CommandsConfig | None = None,
 ) -> None:
-    """Выполняет стадию lint по .pitstop.toml (или пропускает при lint = false)."""
+    """Выполняет стадию lint по .pitstop.toml (или пропускает, если команда не задана)."""
     if commands is not None:
         cmd = commands.resolve_lint(max_fix_attempts)
         if cmd is None:
@@ -506,12 +621,12 @@ def _run_lint_stage(
 
 def _run_test_stage(
     max_fix_attempts: int,
-    agent: str,
+    agent: str | Sequence[str],
     report: PipelineReport | None = None,
     *,
     commands: CommandsConfig | None = None,
 ) -> None:
-    """Выполняет стадию test по .pitstop.toml (или пропускает при test = false)."""
+    """Выполняет стадию test по .pitstop.toml (или пропускает, если команда не задана)."""
     if commands is not None:
         cmd = commands.test
         if cmd is None:
@@ -654,13 +769,16 @@ def get_diff(base_branch: str = "main") -> str:
 def ai_review(
     max_fix_attempts: int = 2,
     base_branch: str = "main",
-    agent: str = "agy",
+    agent: str | Sequence[str] = "agy",
     report: PipelineReport | None = None,
     *,
     skip_stages: frozenset[str] = frozenset(),
     commands: CommandsConfig | None = None,
+    fix_agent: str | Sequence[str] | None = None,
 ) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
+    review_agents = _normalize_agents(agent) or ("agy",)
+    fix_agents = _normalize_agents(fix_agent) if fix_agent is not None else review_agents
     review_prompt = (
         "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
     )
@@ -681,21 +799,17 @@ def ai_review(
             return
 
         truncated_diff = truncate_text(diff)
-        print(f"\n🤖 Запускаю AI-ревью через {agent}...")
-        review = run_agent(
+        print(f"\n🤖 Запускаю AI-ревью через {review_agents[0]}...")
+        _, review = run_agent_with_fallback(
             f"{review_prompt}\n\n```diff\n{truncated_diff}\n```",
-            agent=agent,
+            agents=review_agents,
             capture=True,
+            require_non_empty=True,
         )
-        if not review.strip():
-            sys.exit(
-                f"\n❌ Агент '{agent}' вернул пустой ответ "
-                "(возможно, изменился формат вывода или произошёл сбой)."
-            )
         print(review)
 
         prompt_text = (
-            f"\nДальше? [y — продолжить / f — исправить через {agent} / N — стоп]: "
+            f"\nДальше? [y — продолжить / f — исправить через {fix_agents[0]} / N — стоп]: "
             if max_fix_attempts > 0
             else "\nДальше? [y — продолжить / N — стоп]: "
         )
@@ -729,11 +843,11 @@ def ai_review(
                 "Не запускай shell-команды самостоятельно.\n\n"
                 f"{review}"
             )
-            run_agent(fix_prompt, agent=agent, allow_edits=True)
+            run_agent_with_fallback(fix_prompt, agents=fix_agents, allow_edits=True)
             if "lint" not in skip_stages:
-                _run_lint_stage(max_fix_attempts, agent, report, commands=commands)
+                _run_lint_stage(max_fix_attempts, fix_agents, report, commands=commands)
             if "test" not in skip_stages:
-                _run_test_stage(max_fix_attempts, agent, report, commands=commands)
+                _run_test_stage(max_fix_attempts, fix_agents, report, commands=commands)
             continue
 
         sys.exit("Остановлено пользователем на стадии review.")
@@ -776,7 +890,7 @@ def run_gh_pr_create(base_branch: str, title: str, body: str) -> None:
 
 def create_pr(
     base_branch: str = "main",
-    agent: str | None = "agy",
+    agent: str | Sequence[str] | None = "agy",
     report: PipelineReport | None = None,
     *,
     pr_lang: str = DEFAULT_PR_LANG,
@@ -815,10 +929,11 @@ def create_pr(
         )
 
     git_ctx = get_pr_git_context(base_branch, DIFF_EXCLUDES)
+    agents = _normalize_agents(agent)
     if report is None:
         report = PipelineReport(
             base_branch=base_branch,
-            agent=agent or "",
+            agent=agents[0] if agents else "",
             started_from="pr",
         )
     if not report.head_branch:
@@ -830,8 +945,8 @@ def create_pr(
         print(f"\n⏭ Пропуск стадии pr: нет изменений относительно origin/{base_branch}.")
         return
 
-    if agent:
-        print(f"\n📝 Генерирую описание PR ({pr_lang}) через {agent}...")
+    if agents:
+        print(f"\n📝 Генерирую описание PR ({pr_lang}) через {agents[0]}...")
     else:
         print(f"\n📝 Генерирую описание PR ({pr_lang})...")
     draft = draft_pr(
@@ -922,23 +1037,29 @@ def parse_skip_stages(raw_values: list[str] | None) -> frozenset[str]:
 def build_stages(
     max_fix_attempts: int,
     base_branch: str = "main",
-    agent: str | None = "agy",
+    agent: str | Sequence[str] | None = "agy",
     report: PipelineReport | None = None,
     *,
     pr_lang: str = DEFAULT_PR_LANG,
     pr_preview: bool = False,
     skip_stages: frozenset[str] = frozenset(),
     commands: CommandsConfig | None = None,
+    review_agent: str | Sequence[str] | None = None,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
-    active_agent = agent or "agy"
+    active_agents = _normalize_agents(agent) or ("agy",)
+    active_agent_arg = _collapse_agents(active_agents) or "agy"
+    active_review_agents = (
+        _normalize_agents(review_agent) if review_agent is not None else active_agents
+    )
+    active_review_arg = _collapse_agents(active_review_agents) or active_agent_arg
     return [
         ("rebase", lambda: _run_rebase_stage(base_branch, report)),
         (
             "lint",
             lambda: _run_lint_stage(
                 max_fix_attempts,
-                active_agent,
+                active_agent_arg,
                 report,
                 commands=commands,
             ),
@@ -947,7 +1068,7 @@ def build_stages(
             "test",
             lambda: _run_test_stage(
                 max_fix_attempts,
-                active_agent,
+                active_agent_arg,
                 report,
                 commands=commands,
             ),
@@ -957,10 +1078,11 @@ def build_stages(
             lambda: ai_review(
                 max_fix_attempts,
                 base_branch,
-                active_agent,
+                active_review_arg,
                 report=report,
                 skip_stages=skip_stages,
                 commands=commands,
+                fix_agent=active_agent_arg,
             ),
         ),
         ("push", lambda: push_branch(base_branch)),
@@ -1031,10 +1153,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="AI-агент: agy или codex (по умолчанию автоопределение)",
     )
     run_parser.add_argument(
+        "--review-agent",
+        choices=AGENT_NAMES,
+        default=None,
+        help="AI-агент для стадии review: agy или codex",
+    )
+    run_parser.add_argument(
         "--pr-lang",
         choices=PR_LANGS,
         default=None,
-        help="Язык описания PR: en или ru (по умолчанию en, либо PITSTOP_PR_LANG)",
+        help="Язык описания PR: en или ru (по умолчанию из конфига или en)",
     )
     run_parser.add_argument(
         "--pr-preview",
@@ -1055,29 +1183,87 @@ def build_parser() -> argparse.ArgumentParser:
     init_parser.add_argument(
         "--force",
         action="store_true",
-        help=f"Перезаписать существующий {CONFIG_FILENAME}",
+        help="Перезаписать существующий файл конфигурации",
+    )
+    init_parser.add_argument(
+        "--global",
+        dest="is_global",
+        action="store_true",
+        help="Создать глобальный пользовательский конфиг (~/.config/pitstop/config.toml)",
     )
     return parser
 
 
-def _resolve_run_agent(
+def _compute_active_stages(
+    start_from: str,
+    skip_stages: frozenset[str],
+    *,
+    local: bool,
+    pr_preview: bool,
+) -> set[str]:
+    """Вычисляет множество стадий, которые реально будут запущены."""
+    start_idx = STAGE_NAMES.index(start_from)
+    active: set[str] = set()
+    for stage_name in STAGE_NAMES[start_idx:]:
+        if stage_name in skip_stages:
+            continue
+        if stage_name == "push" and (local or pr_preview):
+            continue
+        if stage_name == "pr" and local and not pr_preview:
+            continue
+        active.add(stage_name)
+    return active
+
+
+def _resolve_run_agents(
     args: argparse.Namespace,
     active_stages: set[str],
     max_fix: int,
     commands: CommandsConfig | None,
-) -> str | None:
-    """Определяет и валидирует AI-агент с учётом фактически активных стадий."""
+    user_agents: tuple[tuple[str, ...], tuple[str, ...]] = ((), ()),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Определяет цепочки агентов (default_agents, review_agents) для активных стадий."""
+    default_priority, review_priority = user_agents
+    effective_default_prio = default_priority or None
+    effective_review_prio = review_priority or default_priority or None
+
     lint_runs = "lint" in active_stages and (
         commands is None or commands.resolve_lint(max_fix) is not None
     )
     test_runs = "test" in active_stages and (
         commands is None or commands.test is not None
     )
-    if "review" in active_stages or (max_fix > 0 and (lint_runs or test_runs)):
-        return resolve_agent(args.agent)
-    if "pr" in active_stages:
-        return resolve_optional_agent(args.agent)
-    return resolve_agent(args.agent) if args.agent else None
+    need_default_required = max_fix > 0 and (lint_runs or test_runs)
+    need_review = "review" in active_stages
+
+    if need_default_required or args.agent:
+        default_agents = resolve_agent_chain(
+            args.agent,
+            env_var="PITSTOP_AGENT",
+            priority=effective_default_prio,
+            optional=False,
+        )
+    elif ("review" in active_stages and max_fix > 0) or "pr" in active_stages:
+        default_agents = resolve_agent_chain(
+            args.agent,
+            env_var="PITSTOP_AGENT",
+            priority=effective_default_prio,
+            optional=True,
+        )
+    else:
+        default_agents = ()
+
+    if need_review or args.review_agent:
+        review_agents = resolve_agent_chain(
+            args.review_agent,
+            env_var="PITSTOP_REVIEW_AGENT",
+            priority=effective_review_prio,
+            optional=False,
+        )
+    else:
+        review_agents = default_agents
+
+    return default_agents, review_agents
 
 
 def main() -> None:
@@ -1089,6 +1275,18 @@ def main() -> None:
         parser.print_help(sys.stderr)
         sys.exit(2)
     if args.command == "init":
+        if args.is_global:
+            try:
+                cfg_path = init_user_config(force=args.force)
+            except ConfigError as err:
+                sys.exit(f"\n❌ {err}")
+            preview = cfg_path.read_text(encoding="utf-8").strip()
+            print(
+                f"✅ Создан {cfg_path}\n\n{preview}\n\n"
+                "Раскомментируй нужные параметры для личных настроек по умолчанию."
+            )
+            return
+
         repo_root = get_repo_root()
         try:
             cfg_path = init_config(repo_root, force=args.force)
@@ -1099,6 +1297,12 @@ def main() -> None:
             f"✅ Создан {cfg_path}\n\n{preview}\n\n"
             "При необходимости отредактируй команды под свой проект."
         )
+        global_path = get_user_config_path()
+        if not global_path.exists() and not global_path.is_symlink():
+            print(
+                "\n💡 Личные настройки агентов можно создать командой: "
+                "pitstop init --global"
+            )
         return
     if args.command != "run":
         sys.exit(f"Неизвестная команда: {args.command}")
@@ -1109,42 +1313,50 @@ def main() -> None:
     base_branch = get_base_branch()
     branch = ensure_feature_branch(base_branch)
 
-    max_fix = 0 if args.no_fix else max(0, args.max_fix)
-    skip_stages = parse_skip_stages(args.skip)
-    pr_lang = resolve_pr_lang(args.pr_lang)
+    try:
+        user_config = load_user_config()
+    except ConfigError as err:
+        sys.exit(f"\n❌ {err}")
 
-    start_idx = STAGE_NAMES.index(args.start_from)
-    active_stages: set[str] = set()
-    for stage_name in STAGE_NAMES[start_idx:]:
-        if stage_name in skip_stages:
-            continue
-        if stage_name == "push" and (args.local or args.pr_preview):
-            continue
-        if stage_name == "pr" and args.local and not args.pr_preview:
-            continue
-        active_stages.add(stage_name)
+    if args.pr_lang or os.environ.get("PITSTOP_PR_LANG"):
+        resolve_pr_lang(args.pr_lang)
 
-    needs_config = (
-        ("lint" in active_stages)
-        or ("test" in active_stages)
-        or (
-            "review" in active_stages
-            and max_fix > 0
-            and ("lint" not in skip_stages or "test" not in skip_stages)
-        )
+    user_agents = (
+        (user_config.agents.default, user_config.agents.review)
+        if user_config is not None
+        else ((), ())
     )
+    max_fix = 0 if args.no_fix else max(0, args.max_fix)
+    cli_skip = parse_skip_stages(args.skip)
+
+    try:
+        pre_config = load_config(repo_root, required=False)
+    except ConfigError as err:
+        sys.exit(f"\n❌ {err}")
+
+    pre_config_skip = pre_config.pipeline.skip if pre_config is not None else frozenset()
+    pre_skip = cli_skip | pre_config_skip
+    pre_active_stages = _compute_active_stages(
+        args.start_from, pre_skip, local=args.local, pr_preview=args.pr_preview
+    )
+
     report = PipelineReport(
         base_branch=base_branch,
         head_branch=branch,
         started_from=args.start_from,
     )
 
-    pre_resolved_agent: str | None = None
-    if "rebase" in active_stages and (args.agent or "review" in active_stages):
-        pre_resolved_agent = resolve_agent(args.agent)
+    pre_resolved_agents: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+    if "rebase" in pre_active_stages and (
+        args.agent or args.review_agent or "review" in pre_active_stages
+    ):
+        pre_commands = pre_config.commands if pre_config is not None else None
+        pre_resolved_agents = _resolve_run_agents(
+            args, pre_active_stages, max_fix, pre_commands, user_agents
+        )
 
     ran_rebase = False
-    if "rebase" in active_stages:
+    if "rebase" in pre_active_stages:
         print("\n=== Стадия: rebase ===")
         try:
             _run_rebase_stage(base_branch, report)
@@ -1156,28 +1368,61 @@ def main() -> None:
         ran_rebase = True
 
     try:
-        config = load_config(repo_root, required=needs_config)
+        config = (
+            load_config(repo_root, required=False) if ran_rebase else pre_config
+        )
     except ConfigError as err:
         sys.exit(f"\n❌ {err}")
-    commands = config.commands if config is not None else None
 
-    agent = (
-        pre_resolved_agent
-        if pre_resolved_agent is not None
-        else _resolve_run_agent(args, active_stages, max_fix, commands)
+    config_skip = config.pipeline.skip if config is not None else frozenset()
+    skip_stages = cli_skip | config_skip
+    active_stages = _compute_active_stages(
+        args.start_from, skip_stages, local=args.local, pr_preview=args.pr_preview
     )
-    report.agent = agent or ""
+
+    needs_config = (
+        ("lint" in active_stages)
+        or ("test" in active_stages)
+        or (
+            "review" in active_stages
+            and max_fix > 0
+            and ("lint" not in skip_stages or "test" not in skip_stages)
+        )
+    )
+    if config is None and needs_config:
+        try:
+            config = load_config(repo_root, required=True)
+        except ConfigError as err:
+            sys.exit(f"\n❌ {err}")
+
+    commands = config.commands if config is not None else None
+    pr_lang = resolve_pr_lang(
+        args.pr_lang,
+        repo_lang=config.pr.lang if config is not None else None,
+        user_lang=user_config.pr.lang if user_config is not None else None,
+    )
+
+    if pre_resolved_agents is not None:
+        default_agents, review_agents = pre_resolved_agents
+    else:
+        default_agents, review_agents = _resolve_run_agents(
+            args, active_stages, max_fix, commands, user_agents
+        )
+    report.agent = default_agents[0] if default_agents else (
+        review_agents[0] if review_agents else ""
+    )
 
     started = False
     for name, fn in build_stages(
         max_fix,
         base_branch,
-        agent,
+        _collapse_agents(default_agents),
         report,
         pr_lang=pr_lang,
         pr_preview=args.pr_preview,
         skip_stages=skip_stages,
         commands=commands,
+        review_agent=_collapse_agents(review_agents),
     ):
         if name == args.start_from:
             started = True
@@ -1193,7 +1438,7 @@ def main() -> None:
                     )
                 )
             continue
-        if name in skip_stages:
+        if name in cli_skip:
             print(f"\n⏭ Пропуск стадии {name} (--skip)")
             if name in PRE_PR_STAGES:
                 report.record(
@@ -1201,6 +1446,17 @@ def main() -> None:
                         name=name,
                         status="skipped",
                         summary="skipped via --skip",
+                    )
+                )
+            continue
+        if name in config_skip:
+            print(f"\n⏭ Пропуск стадии {name} (отключена в {CONFIG_FILENAME})")
+            if name in PRE_PR_STAGES:
+                report.record(
+                    StageRecord(
+                        name=name,
+                        status="skipped",
+                        summary=f"disabled in {CONFIG_FILENAME}",
                     )
                 )
             continue

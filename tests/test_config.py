@@ -11,7 +11,13 @@ def test_load_config_valid_full_and_partial(tmp_path: Path):
         "[commands]\n"
         'lint = "uv run ruff check ."\n'
         'lint_fix = "uv run ruff check --fix ."\n'
-        'test = "uv run pytest"\n',
+        'test = "uv run pytest"\n'
+        "\n"
+        "[pr]\n"
+        'lang = "ru"\n'
+        "\n"
+        "[pipeline]\n"
+        'skip = ["rebase", "review"]\n',
         encoding="utf-8",
     )
 
@@ -23,6 +29,8 @@ def test_load_config_valid_full_and_partial(tmp_path: Path):
     assert loaded.commands.test == "uv run pytest"
     assert loaded.commands.resolve_lint(0) == "uv run ruff check ."
     assert loaded.commands.resolve_lint(2) == "uv run ruff check --fix ."
+    assert loaded.pr.lang == "ru"
+    assert loaded.pipeline.skip == frozenset({"rebase", "review"})
 
     cfg_file.write_text('[commands]\nlint = "make lint"\n', encoding="utf-8")
     loaded = config.load_config(tmp_path)
@@ -30,19 +38,37 @@ def test_load_config_valid_full_and_partial(tmp_path: Path):
     assert loaded.commands.resolve_lint(0) == "make lint"
     assert loaded.commands.resolve_lint(2) == "make lint"
     assert loaded.commands.test is None
+    assert loaded.pr.lang is None
+    assert loaded.pipeline.skip == frozenset()
 
 
-def test_load_config_allows_false_to_disable_stages(tmp_path: Path):
+def test_load_config_allows_pr_or_pipeline_without_commands(tmp_path: Path):
+    cfg_file = tmp_path / config.CONFIG_FILENAME
+    cfg_file.write_text('[pr]\nlang = "EN"\n', encoding="utf-8")
+    loaded = config.load_config(tmp_path)
+    assert loaded is not None
+    assert loaded.pr.lang == "en"
+    assert loaded.commands == config.CommandsConfig()
+    assert loaded.pipeline.skip == frozenset()
+
+    cfg_file.write_text('[pipeline]\nskip = ["lint", "test"]\n', encoding="utf-8")
+    loaded = config.load_config(tmp_path)
+    assert loaded is not None
+    assert loaded.pipeline.skip == frozenset({"lint", "test"})
+
+
+@pytest.mark.parametrize("raw", ["lint = false", "test = false", "lint = true"])
+def test_load_config_rejects_boolean_command_values_with_skip_hint(
+    tmp_path: Path, raw: str
+):
     (tmp_path / config.CONFIG_FILENAME).write_text(
-        "[commands]\nlint = false\ntest = false\n",
+        f"[commands]\n{raw}\n",
         encoding="utf-8",
     )
 
-    loaded = config.load_config(tmp_path)
-    assert loaded is not None
-    assert loaded.commands.lint is None
-    assert loaded.commands.resolve_lint(2) is None
-    assert loaded.commands.test is None
+    with pytest.raises(config.ConfigError) as exc_info:
+        config.load_config(tmp_path)
+    assert "[pipeline] skip" in str(exc_info.value)
 
 
 def test_load_config_missing_required_vs_optional(tmp_path: Path):
@@ -59,14 +85,25 @@ def test_load_config_missing_required_vs_optional(tmp_path: Path):
 @pytest.mark.parametrize(
     "content",
     [
+        "",
+        "# only comment\n",
         "[commands\nlint = 'ruff'",
         "[other]\nfoo = 1\n",
         '[commands]\nlint = "ruff"\n[extra]\nx = 1\n',
         '[commands]\nlnt = "ruff"\n',
         '[commands]\nlint = "   "\n',
-        "[commands]\nlint = true\n",
         '[commands]\nlint = false\nlint_fix = "ruff --fix"\n',
         '[commands]\nlint_fix = "ruff --fix"\n',
+        'commands = "not-a-table"\n',
+        'pr = "not-a-table"\n',
+        '[pr]\nextra = "x"\n',
+        '[pr]\nlang = "fr"\n',
+        "[pr]\nlang = 123\n",
+        'pipeline = "not-a-table"\n',
+        '[pipeline]\nextra = []\n',
+        '[pipeline]\nskip = "rebase"\n',
+        "[pipeline]\nskip = [123]\n",
+        '[pipeline]\nskip = ["unknown"]\n',
     ],
 )
 def test_load_config_invalid_fails_even_when_optional(tmp_path: Path, content: str):
@@ -76,7 +113,7 @@ def test_load_config_invalid_fails_even_when_optional(tmp_path: Path, content: s
         config.load_config(tmp_path, required=False)
 
 
-def test_render_init_template_detects_project_type(tmp_path: Path):
+def test_render_init_template_detects_project_type_and_parses(tmp_path: Path):
     uv_dir = tmp_path / "uv_repo"
     uv_dir.mkdir()
     (uv_dir / "uv.lock").write_text("", encoding="utf-8")
@@ -84,6 +121,13 @@ def test_render_init_template_detects_project_type(tmp_path: Path):
     assert 'lint = "uv run ruff check ."' in uv_tpl
     assert 'lint_fix = "uv run ruff check --fix ."' in uv_tpl
     assert 'test = "uv run pytest"' in uv_tpl
+    assert '\n[pr]\n# lang = "en"\n' in uv_tpl
+    assert "Default:" not in uv_tpl
+    assert "= false" not in uv_tpl
+    assert '\n[pipeline]\n# skip = ["rebase", "review"]\n' in uv_tpl
+    assert "pitstop run --skip rebase,review" in uv_tpl
+    (uv_dir / config.CONFIG_FILENAME).write_text(uv_tpl, encoding="utf-8")
+    assert config.load_config(uv_dir) is not None
 
     py_dir = tmp_path / "py_repo"
     py_dir.mkdir()
@@ -91,14 +135,26 @@ def test_render_init_template_detects_project_type(tmp_path: Path):
     py_tpl = config.render_init_template(py_dir)
     assert 'lint = "ruff check ."' in py_tpl
     assert 'test = "pytest"' in py_tpl
+    assert '\n[pr]\n# lang = "en"\n' in py_tpl
+    assert '\n[pipeline]\n# skip = ["rebase", "review"]\n' in py_tpl
+    assert "Default:" not in py_tpl
+    assert "= false" not in py_tpl
+    (py_dir / config.CONFIG_FILENAME).write_text(py_tpl, encoding="utf-8")
+    assert config.load_config(py_dir) is not None
 
     other_dir = tmp_path / "other_repo"
     other_dir.mkdir()
     (other_dir / "package.json").write_text("{}", encoding="utf-8")
     other_tpl = config.render_init_template(other_dir)
-    assert "lint = false" in other_tpl
-    assert "test = false" in other_tpl
+    assert "= false" not in other_tpl
+    assert "Default:" not in other_tpl
+    assert '\n[pr]\n# lang = "en"\n' in other_tpl
+    assert "[pipeline]\nskip = [\"lint\", \"test\"]" in other_tpl
     assert "npm run lint" in other_tpl
+    (other_dir / config.CONFIG_FILENAME).write_text(other_tpl, encoding="utf-8")
+    loaded_other = config.load_config(other_dir)
+    assert loaded_other is not None
+    assert loaded_other.pipeline.skip == frozenset({"lint", "test"})
 
 
 def test_init_config_refuses_overwrite_without_force(tmp_path: Path):
@@ -107,7 +163,7 @@ def test_init_config_refuses_overwrite_without_force(tmp_path: Path):
     assert created == tmp_path / config.CONFIG_FILENAME
     assert 'test = "uv run pytest"' in created.read_text(encoding="utf-8")
 
-    created.write_text("[commands]\nlint = false\n", encoding="utf-8")
+    created.write_text('[pipeline]\nskip = ["lint"]\n', encoding="utf-8")
     with pytest.raises(config.ConfigError) as exc_info:
         config.init_config(tmp_path, force=False)
     assert "--force" in str(exc_info.value)
@@ -235,3 +291,91 @@ def test_init_config_preserves_symlink_if_template_render_fails(
 
     assert cfg_path.is_symlink()
     assert target_file.read_text(encoding="utf-8") == "KEEP = 1\n"
+
+
+def test_get_user_config_path_respects_xdg_config_home(monkeypatch, tmp_path: Path):
+    custom = tmp_path / "custom-xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom))
+    assert config.get_user_config_path() == custom / "pitstop" / "config.toml"
+
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    assert config.get_user_config_path() == Path.home() / ".config" / "pitstop" / "config.toml"
+
+
+def test_load_user_config_missing_empty_and_valid(tmp_path: Path):
+    cfg_path = tmp_path / "pitstop" / "config.toml"
+    assert config.load_user_config(cfg_path) is None
+
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(config.render_global_init_template(), encoding="utf-8")
+    loaded_empty = config.load_user_config(cfg_path)
+    assert loaded_empty is not None
+    assert loaded_empty.agents.default == ()
+    assert loaded_empty.agents.review == ()
+    assert loaded_empty.pr.lang is None
+
+    cfg_path.write_text(
+        "[agents]\n"
+        'default = ["agy", "codex", "agy"]\n'
+        'review = ["codex", "agy"]\n'
+        "\n"
+        "[pr]\n"
+        'lang = "ru"\n',
+        encoding="utf-8",
+    )
+    loaded = config.load_user_config(cfg_path)
+    assert loaded is not None
+    assert loaded.agents.default == ("agy", "codex")
+    assert loaded.agents.review == ("codex", "agy")
+    assert loaded.pr.lang == "ru"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[commands]\nlint = 'ruff'\n",
+        "[unknown]\nfoo = 1\n",
+        'agents = "bad"\n',
+        "[agents]\nextra = ['agy']\n",
+        "[agents]\ndefault = []\n",
+        '[agents]\ndefault = "agy"\n',
+        '[agents]\nreview = ["unknown"]\n',
+        "[agents]\nreview = [123]\n",
+        '[pr]\nlang = "de"\n',
+    ],
+)
+def test_load_user_config_rejects_invalid_content(tmp_path: Path, content: str):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(content, encoding="utf-8")
+    with pytest.raises(config.ConfigError):
+        config.load_user_config(cfg_path)
+
+
+def test_init_user_config_creates_parents_options_commented_and_respects_force(
+    tmp_path: Path,
+):
+    cfg_path = tmp_path / "nested" / "pitstop" / "config.toml"
+    created = config.init_user_config(cfg_path)
+    assert created == cfg_path
+    text = created.read_text(encoding="utf-8")
+    active_lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert active_lines == ["[agents]", "[pr]"]
+    assert '# default = ["agy", "codex"]' in text
+    assert '# review = ["codex", "agy"]' in text
+    assert '# lang = "en"' in text
+    loaded = config.load_user_config(created)
+    assert loaded is not None
+    assert loaded.agents.default == ()
+    assert loaded.agents.review == ()
+    assert loaded.pr.lang is None
+
+    with pytest.raises(config.ConfigError) as exc_info:
+        config.init_user_config(cfg_path, force=False)
+    assert "--global --force" in str(exc_info.value)
+
+    config.init_user_config(cfg_path, force=True)
+    assert created.read_text(encoding="utf-8") == text
