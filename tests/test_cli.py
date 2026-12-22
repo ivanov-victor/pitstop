@@ -2033,3 +2033,11 @@ def test_build_stages_and_ai_review_do_not_fallback_to_agy_when_default_missing(
     with pytest.raises(SystemExit) as exc_info:
         cli.run_with_fix("pytest", max_attempts=1, agent=())
     assert "Агент для автоисправления не найден" in str(exc_info.value)
+
+
+def test_resolve_agent_chain_only_enables_fallback_with_explicit_priority(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+
+    assert cli.resolve_agent_chain(None) == ("agy",)
+    assert cli.resolve_agent_chain(None, priority=("agy", "codex")) == ("agy", "codex")
+    assert cli.resolve_agent_chain(None, priority=("codex", "agy")) == ("codex", "agy")

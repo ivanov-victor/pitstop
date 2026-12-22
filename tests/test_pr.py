@@ -120,7 +120,6 @@ def test_render_verification_section_en_and_ru():
         base_branch="main",
         head_branch="feat/pr",
         head_sha="abc1234",
-        agent="codex",
     )
     report.record(pr.StageRecord("rebase", "passed", command="git rebase origin/main"))
     report.record(

@@ -192,13 +192,13 @@ def resolve_agent_chain(
     """Возвращает упорядоченную цепочку доступных AI-агентов для запуска с fallback."""
     if requested:
         return (resolve_agent(requested),)
-    env_val = os.environ.get(env_var)
-    if env_val:
-        return (resolve_agent(env_val),)
+    env_value = os.environ.get(env_var)
+    if env_value:
+        return (resolve_agent(env_value),)
     if env_var != "PITSTOP_AGENT":
-        fallback_env = os.environ.get("PITSTOP_AGENT")
-        if fallback_env:
-            return (resolve_agent(fallback_env),)
+        general_env_value = os.environ.get("PITSTOP_AGENT")
+        if general_env_value:
+            return (resolve_agent(general_env_value),)
     if priority:
         found = tuple(dict.fromkeys(name for name in priority if shutil.which(name)))
         if found:
@@ -210,10 +210,7 @@ def resolve_agent_chain(
     first = resolve_optional_agent(None) if optional else resolve_agent(None)
     if first is None:
         return ()
-    rest = tuple(
-        name for name in AGENT_NAMES if name != first and shutil.which(name)
-    )
-    return (first, *rest)
+    return (first,)
 
 
 def _run_agy(
@@ -952,7 +949,6 @@ def create_pr(
     if report is None:
         report = PipelineReport(
             base_branch=base_branch,
-            agent=agents[0] if agents else "",
             started_from="pr",
         )
     if not report.head_branch:
@@ -1422,9 +1418,6 @@ def main() -> None:
 
     default_agents, review_agents = _resolve_run_agents(
         args, active_stages, max_fix, commands, user_agents
-    )
-    report.agent = default_agents[0] if default_agents else (
-        review_agents[0] if review_agents else ""
     )
 
     started = False

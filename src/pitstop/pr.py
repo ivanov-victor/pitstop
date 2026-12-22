@@ -59,7 +59,6 @@ class PipelineReport:
     base_branch: str
     head_branch: str = ""
     head_sha: str = ""
-    agent: str = ""
     started_from: str = "rebase"
     stages: list[StageRecord] = field(default_factory=list)
 
