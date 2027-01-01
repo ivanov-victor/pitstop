@@ -429,14 +429,30 @@ def test_render_verification_section_localizes_skip_and_disabled_summaries():
     report.record(
         pr.StageRecord(name="test", status="skipped", summary="disabled in .pitstop.toml")
     )
+    report.record(
+        pr.StageRecord(name="review", status="passed", summary="AI review completed (-y)")
+    )
 
     section_ru = pr.render_verification_section(report, lang="ru")
     assert "пропущена (--skip)" in section_ru
     assert "отключена в .pitstop.toml" in section_ru
+    assert "AI-ревью выполнено (-y)" in section_ru
 
     section_en = pr.render_verification_section(report, lang="en")
     assert "skipped via --skip" in section_en
     assert "disabled in .pitstop.toml" in section_en
+    assert "AI review completed (-y)" in section_en
+
+
+def test_resolve_pr_draft_precedence():
+    assert pr.resolve_pr_draft() is False
+    assert pr.resolve_pr_draft(yes=True) is True
+    assert pr.resolve_pr_draft(yes=False, user_draft=True) is True
+    assert pr.resolve_pr_draft(yes=True, user_draft=False) is False
+    assert pr.resolve_pr_draft(user_draft=False, repo_draft=True) is True
+    assert pr.resolve_pr_draft(user_draft=True, repo_draft=False, yes=True) is False
+    assert pr.resolve_pr_draft(repo_draft=False, yes=False, draft=True) is True
+    assert pr.resolve_pr_draft(repo_draft=True, yes=True, ready=True) is False
 
 
 def test_draft_pr_falls_back_across_agent_priority_list(capsys):

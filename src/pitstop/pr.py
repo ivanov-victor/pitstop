@@ -110,6 +110,26 @@ def resolve_pr_lang(
     return lang
 
 
+def resolve_pr_draft(
+    *,
+    draft: bool = False,
+    ready: bool = False,
+    yes: bool = False,
+    repo_draft: bool | None = None,
+    user_draft: bool | None = None,
+) -> bool:
+    """Определяет статус Draft PR: --draft / --ready > .pitstop.toml > user config > -y > False."""
+    if draft:
+        return True
+    if ready:
+        return False
+    if repo_draft is not None:
+        return repo_draft
+    if user_draft is not None:
+        return user_draft
+    return yes
+
+
 def extract_command_summary(cmd: str, output: str) -> str:
     """Извлекает короткую фактическую однострочную сводку из вывода команды (<= 100 символов)."""
     lines = [line.strip() for line in output.splitlines() if line.strip()]
@@ -358,6 +378,8 @@ def _localize_stage_summary(summary: str, lang: str) -> str:
         return summary
     if summary == "AI review approved":
         return "AI-ревью подтверждено"
+    if summary == "AI review completed (-y)":
+        return "AI-ревью выполнено (-y)"
     if summary == "skipped via --skip":
         return "пропущена (--skip)"
     if summary == "disabled in .pitstop.toml":

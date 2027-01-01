@@ -16,7 +16,7 @@ USER_CONFIG_RELPATH = Path("pitstop") / "config.toml"
 
 ALLOWED_TOP_KEYS = frozenset({"commands", "pr", "pipeline"})
 ALLOWED_COMMAND_KEYS = frozenset({"lint", "lint_fix", "test"})
-ALLOWED_PR_KEYS = frozenset({"lang"})
+ALLOWED_PR_KEYS = frozenset({"lang", "draft"})
 ALLOWED_PIPELINE_KEYS = frozenset({"skip"})
 ALLOWED_USER_TOP_KEYS = frozenset({"agents", "pr"})
 ALLOWED_AGENTS_KEYS = frozenset({"default", "review"})
@@ -58,6 +58,7 @@ class PRConfig:
     """Настройки генерации PR из секции [pr]."""
 
     lang: str | None = None
+    draft: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -164,20 +165,28 @@ def _parse_pr_section(raw: object, source_name: str) -> PRConfig:
             f"Неизвестные ключи в [pr] ({source_name}): {', '.join(unknown)}. "
             f"Допустимы: {', '.join(sorted(ALLOWED_PR_KEYS))}."
         )
-    if "lang" not in raw:
-        return PRConfig()
-    raw_lang = raw["lang"]
-    if not isinstance(raw_lang, str):
-        raise ConfigError(
-            f"Значение pr.lang в {source_name} должно быть строкой: {', '.join(PR_LANGS)}."
-        )
-    lang = raw_lang.strip().lower()
-    if lang not in PR_LANGS:
-        raise ConfigError(
-            f"Неизвестное значение pr.lang '{raw_lang}' в {source_name}. "
-            f"Доступны: {', '.join(PR_LANGS)}."
-        )
-    return PRConfig(lang=lang)
+    lang: str | None = None
+    if "lang" in raw:
+        raw_lang = raw["lang"]
+        if not isinstance(raw_lang, str):
+            raise ConfigError(
+                f"Значение pr.lang в {source_name} должно быть строкой: {', '.join(PR_LANGS)}."
+            )
+        lang = raw_lang.strip().lower()
+        if lang not in PR_LANGS:
+            raise ConfigError(
+                f"Неизвестное значение pr.lang '{raw_lang}' в {source_name}. "
+                f"Доступны: {', '.join(PR_LANGS)}."
+            )
+    draft: bool | None = None
+    if "draft" in raw:
+        raw_draft = raw["draft"]
+        if not isinstance(raw_draft, bool):
+            raise ConfigError(
+                f"Значение pr.draft в {source_name} должно быть булевым (true или false)."
+            )
+        draft = raw_draft
+    return PRConfig(lang=lang, draft=draft)
 
 
 def _parse_pipeline_section(raw: object, source_name: str) -> PipelineConfig:
@@ -398,6 +407,8 @@ def render_init_template(repo_root: Path) -> str:
             '# Pull request description language ("en" or "ru").\n'
             "[pr]\n"
             '# lang = "en"\n'
+            "# Create pull requests as drafts by default.\n"
+            "# draft = true\n"
             "\n"
             "# Skip pipeline stages permanently for this repo.\n"
             "# Stages: rebase, lint, test, review, push, pr\n"
@@ -415,6 +426,8 @@ def render_init_template(repo_root: Path) -> str:
             '# Pull request description language ("en" or "ru").\n'
             "[pr]\n"
             '# lang = "en"\n'
+            "# Create pull requests as drafts by default.\n"
+            "# draft = true\n"
             "\n"
             "# Skip pipeline stages permanently for this repo.\n"
             "# Stages: rebase, lint, test, review, push, pr\n"
@@ -433,6 +446,8 @@ def render_init_template(repo_root: Path) -> str:
         '# Pull request description language ("en" or "ru").\n'
         "[pr]\n"
         '# lang = "en"\n'
+        "# Create pull requests as drafts by default.\n"
+        "# draft = true\n"
         "\n"
         "# Skip pipeline stages permanently for this repo.\n"
         "# Stages: rebase, lint, test, review, push, pr\n"
@@ -454,6 +469,8 @@ def render_global_init_template() -> str:
         '# Fallback pull request description language ("en" or "ru") when not set in .pitstop.toml.\n'
         "[pr]\n"
         '# lang = "en"\n'
+        "# Fallback draft mode for created PRs when not set in .pitstop.toml.\n"
+        "# draft = true\n"
     )
 
 

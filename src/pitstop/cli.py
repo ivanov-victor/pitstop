@@ -34,6 +34,7 @@ from pitstop.pr import (
     extract_command_summary,
     format_pr_preview,
     get_pr_git_context,
+    resolve_pr_draft,
     resolve_pr_lang,
 )
 
@@ -777,6 +778,7 @@ def ai_review(
     skip_stages: frozenset[str] = frozenset(),
     commands: CommandsConfig | None = None,
     fix_agent: str | Sequence[str] | None = None,
+    yes: bool = False,
 ) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
     review_agents = _normalize_agents(agent)
@@ -811,6 +813,19 @@ def ai_review(
             require_non_empty=True,
         )
         print(review)
+
+        if yes:
+            print("\nℹ️ Режим -y: интерактивное подтверждение review пропущено.")
+            if report is not None:
+                report.record(
+                    StageRecord(
+                        name="review",
+                        status="passed",
+                        fix_attempts=fix_rounds,
+                        summary="AI review completed (-y)",
+                    )
+                )
+            return
 
         if max_fix_attempts > 0 and not fix_agents:
             print(
@@ -880,7 +895,9 @@ def push_branch(base_branch: str = "main") -> None:
     run(["git", "push", "--force-with-lease", "-u", "origin", "HEAD"])
 
 
-def run_gh_pr_create(base_branch: str, title: str, body: str) -> None:
+def run_gh_pr_create(
+    base_branch: str, title: str, body: str, *, draft: bool = False
+) -> None:
     """Создаёт PR через gh, передавая тело через временный файл (не занимая stdin)."""
     fd, tmp_name = tempfile.mkstemp(prefix="pitstop-pr-body-", suffix=".md")
     body_path = Path(tmp_name)
@@ -898,6 +915,8 @@ def run_gh_pr_create(base_branch: str, title: str, body: str) -> None:
             "--body-file",
             str(body_path),
         ]
+        if draft:
+            cmd.append("--draft")
         print(f"\n▶ {shlex.join(cmd)}")
         subprocess.run(cmd, check=True)
     finally:
@@ -911,6 +930,8 @@ def create_pr(
     *,
     pr_lang: str = DEFAULT_PR_LANG,
     preview_only: bool = False,
+    yes: bool = False,
+    draft: bool = False,
 ) -> None:
     """Генерирует структурированный PR, показывает превью и создаёт PR через gh."""
     if not preview_only:
@@ -964,7 +985,7 @@ def create_pr(
         print(f"\n📝 Генерирую описание PR ({pr_lang}) через {agents[0]}...")
     else:
         print(f"\n📝 Генерирую описание PR ({pr_lang})...")
-    draft = draft_pr(
+    pr_draft = draft_pr(
         report,
         agent=agent,
         lang=pr_lang,
@@ -972,29 +993,34 @@ def create_pr(
         git_ctx=git_ctx,
         truncate_fn=truncate_text,
     )
-    if draft.used_fallback:
-        if draft.fallback_reason:
+    if pr_draft.used_fallback:
+        if pr_draft.fallback_reason:
             print(
                 f"\n⚠️ Использован детерминированный черновик PR "
-                f"(причина: {draft.fallback_reason})."
+                f"(причина: {pr_draft.fallback_reason})."
             )
         else:
             print("\n⚠️ Использован детерминированный черновик PR.")
-    print(format_pr_preview(draft))
+    print(format_pr_preview(pr_draft))
 
     if preview_only:
-        print("\nℹ️ Режим --pr-preview: PR не отправлен на GitHub.")
+        pr_label = "Draft PR" if draft else "PR"
+        print(f"\nℹ️ Режим --pr-preview: {pr_label} не отправлен на GitHub.")
         return
 
+    if yes:
+        print("\n🚀 Режим -y: создаю Draft PR..." if draft else "\n🚀 Режим -y: создаю PR...")
+        run_gh_pr_create(base_branch, pr_draft.title, pr_draft.body, draft=draft)
+        return
+
+    prompt_text = (
+        "\nСоздать Draft PR? [y — создать / e — редактировать / f — gh --fill / N — отмена]: "
+        if draft
+        else "\nСоздать PR? [y — создать / e — редактировать / f — gh --fill / N — отмена]: "
+    )
     while True:
         try:
-            answer = (
-                input(
-                    "\nСоздать PR? [y — создать / e — редактировать / f — gh --fill / N — отмена]: "
-                )
-                .strip()
-                .lower()
-            )
+            answer = input(prompt_text).strip().lower()
         except EOFError:
             sys.exit(
                 "\nОстановлено на стадии pr: нет интерактивного ввода. "
@@ -1004,14 +1030,17 @@ def create_pr(
             sys.exit("\nСоздание PR отменено пользователем.")
 
         if answer == "y":
-            run_gh_pr_create(base_branch, draft.title, draft.body)
+            run_gh_pr_create(base_branch, pr_draft.title, pr_draft.body, draft=draft)
             return
         if answer == "e":
-            draft = edit_draft_in_editor(draft)
-            print(format_pr_preview(draft))
+            pr_draft = edit_draft_in_editor(pr_draft)
+            print(format_pr_preview(pr_draft))
             continue
         if answer == "f":
-            run(["gh", "pr", "create", "--base", base_branch, "--fill"])
+            fill_cmd = ["gh", "pr", "create", "--base", base_branch, "--fill"]
+            if draft:
+                fill_cmd.append("--draft")
+            run(fill_cmd)
             return
 
         sys.exit("Создание PR отменено пользователем.")
@@ -1060,6 +1089,8 @@ def build_stages(
     skip_stages: frozenset[str] = frozenset(),
     commands: CommandsConfig | None = None,
     review_agent: str | Sequence[str] | None = None,
+    yes: bool = False,
+    pr_draft: bool = False,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     active_agents = _normalize_agents(agent)
@@ -1098,6 +1129,7 @@ def build_stages(
                 skip_stages=skip_stages,
                 commands=commands,
                 fix_agent=active_agent_arg,
+                yes=yes,
             ),
         ),
         ("push", lambda: push_branch(base_branch)),
@@ -1109,6 +1141,8 @@ def build_stages(
                 report,
                 pr_lang=pr_lang,
                 preview_only=pr_preview,
+                yes=yes,
+                draft=pr_draft,
             ),
         ),
     ]
@@ -1183,6 +1217,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--pr-preview",
         action="store_true",
         help="Сгенерировать и показать черновик PR без push и без отправки на GitHub",
+    )
+    run_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Неинтерактивный режим без input(); по умолчанию создаёт Draft PR",
+    )
+    draft_group = run_parser.add_mutually_exclusive_group()
+    draft_group.add_argument(
+        "--draft",
+        action="store_true",
+        help="Создать PR в статусе Draft",
+    )
+    draft_group.add_argument(
+        "--ready",
+        action="store_true",
+        help="Создать обычный (не Draft) PR, даже с -y или [pr] draft = true",
     )
     run_parser.add_argument(
         "--skip",
@@ -1415,6 +1466,13 @@ def main() -> None:
         repo_lang=config.pr.lang if config is not None else None,
         user_lang=user_config.pr.lang if user_config is not None else None,
     )
+    pr_draft = resolve_pr_draft(
+        draft=args.draft,
+        ready=args.ready,
+        yes=args.yes,
+        repo_draft=config.pr.draft if config is not None else None,
+        user_draft=user_config.pr.draft if user_config is not None else None,
+    )
 
     default_agents, review_agents = _resolve_run_agents(
         args, active_stages, max_fix, commands, user_agents
@@ -1431,6 +1489,8 @@ def main() -> None:
         skip_stages=skip_stages,
         commands=commands,
         review_agent=_collapse_agents(review_agents),
+        yes=args.yes,
+        pr_draft=pr_draft,
     ):
         if name == args.start_from:
             started = True
