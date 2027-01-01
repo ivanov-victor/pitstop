@@ -46,7 +46,7 @@ class StageRecord:
     """Фактический результат выполнения одной стадии пайплайна."""
 
     name: str
-    status: str  # "passed" | "skipped" | "not_run"
+    status: str  # "passed" | "needs_review" | "skipped" | "not_run"
     command: str = ""
     fix_attempts: int = 0
     summary: str = ""
@@ -362,11 +362,13 @@ def _format_stage_status(status: str, lang: str) -> str:
     if lang == "ru":
         return {
             "passed": "✅ пройдена",
+            "needs_review": "❗ требует проверки",
             "skipped": "⏭ пропущена",
             "not_run": "⚪ не запускалась",
         }.get(status, status)
     return {
         "passed": "✅ passed",
+        "needs_review": "❗ needs review",
         "skipped": "⏭ skipped",
         "not_run": "⚪ not run",
     }.get(status, status)
@@ -378,8 +380,8 @@ def _localize_stage_summary(summary: str, lang: str) -> str:
         return summary
     if summary == "AI review approved":
         return "AI-ревью подтверждено"
-    if summary == "AI review completed (-y)":
-        return "AI-ревью выполнено (-y)"
+    if summary == "AI review ran (-y, findings not triaged)":
+        return "AI-ревью запущено (-y), замечания не разобраны"
     if summary == "skipped via --skip":
         return "пропущена (--skip)"
     if summary == "disabled in .pitstop.toml":

@@ -587,7 +587,7 @@ def test_create_pr_creates_when_missing_or_closed(monkeypatch):
     monkeypatch.setattr(
         cli,
         "run_gh_pr_create",
-        lambda base_branch, title, body, *, draft=False: gh_creates.append(
+        lambda base_branch, title, body, *, draft=False, **kwargs: gh_creates.append(
             (base_branch, title, body, draft)
         ),
     )
@@ -728,7 +728,7 @@ def test_create_pr_edit_then_create(monkeypatch):
     monkeypatch.setattr(
         cli,
         "run_gh_pr_create",
-        lambda base_branch, title, body, *, draft=False: gh_creates.append(
+        lambda base_branch, title, body, *, draft=False, **kwargs: gh_creates.append(
             (base_branch, title, body, draft)
         ),
     )
@@ -2093,37 +2093,54 @@ def test_ai_review_yes_skips_input_and_records_completion(monkeypatch, capsys):
     assert agent_calls[0]["allow_edits"] is False
     rec = report.get("review")
     assert rec is not None
-    assert rec.status == "passed"
+    assert rec.status == "needs_review"
     assert rec.fix_attempts == 0
-    assert rec.summary == "AI review completed (-y)"
+    assert rec.summary == "AI review ran (-y, findings not triaged)"
     assert "Режим -y" in capsys.readouterr().out
 
 
 def test_run_gh_pr_create_draft_flag(monkeypatch):
-    cmds = []
+    calls = []
     monkeypatch.setattr(
         cli.subprocess,
         "run",
-        lambda cmd, **kwargs: cmds.append(cmd) or SimpleNamespace(returncode=0),
+        lambda cmd, **kwargs: calls.append((cmd, kwargs)) or SimpleNamespace(returncode=0),
     )
 
     cli.run_gh_pr_create("main", "feat: ready", "body", draft=False)
-    cli.run_gh_pr_create("main", "feat: draft", "body", draft=True)
+    cli.run_gh_pr_create(
+        "main",
+        "feat: draft",
+        "body",
+        draft=True,
+        head_branch="feat/headless",
+        non_interactive=True,
+    )
 
-    assert "--draft" not in cmds[0]
-    assert "--draft" in cmds[1]
+    assert "--draft" not in calls[0][0]
+    assert "--head" not in calls[0][0]
+    assert "stdin" not in calls[0][1]
+    assert "env" not in calls[0][1]
+
+    assert "--draft" in calls[1][0]
+    head_idx = calls[1][0].index("--head")
+    assert calls[1][0][head_idx + 1] == "feat/headless"
+    assert calls[1][1]["stdin"] is subprocess.DEVNULL
+    assert calls[1][1]["env"]["GH_PROMPT_DISABLED"] == "1"
 
 
 @pytest.mark.parametrize("draft_flag", [True, False])
 def test_create_pr_yes_creates_without_input(monkeypatch, draft_flag):
     gh_calls = []
+    view_kwargs = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        view_kwargs.append((cmd, kwargs))
+        return SimpleNamespace(returncode=1, stdout="")
+
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/gh")
     monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
-    monkeypatch.setattr(
-        cli.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
-    )
+    monkeypatch.setattr(cli.subprocess, "run", fake_subprocess_run)
     monkeypatch.setattr(
         cli,
         "get_pr_git_context",
@@ -2146,8 +2163,8 @@ def test_create_pr_yes_creates_without_input(monkeypatch, draft_flag):
     monkeypatch.setattr(
         cli,
         "run_gh_pr_create",
-        lambda base_branch, title, body, *, draft=False: gh_calls.append(
-            (base_branch, title, draft)
+        lambda base_branch, title, body, *, draft=False, head_branch="", non_interactive=False: gh_calls.append(
+            (base_branch, title, draft, head_branch, non_interactive)
         ),
     )
     monkeypatch.setattr(
@@ -2156,7 +2173,9 @@ def test_create_pr_yes_creates_without_input(monkeypatch, draft_flag):
     )
 
     cli.create_pr(yes=True, draft=draft_flag)
-    assert gh_calls == [("main", "feat: headless", draft_flag)]
+    assert view_kwargs[0][1]["stdin"] is subprocess.DEVNULL
+    assert view_kwargs[0][1]["env"]["GH_PROMPT_DISABLED"] == "1"
+    assert gh_calls == [("main", "feat: headless", draft_flag, "feat/headless", True)]
 
 
 def test_create_pr_preview_only_with_yes_and_draft_skips_gh_and_input(
@@ -2232,7 +2251,7 @@ def test_create_pr_interactive_draft_passes_flag_on_y_and_f(monkeypatch):
     monkeypatch.setattr(
         cli,
         "run_gh_pr_create",
-        lambda base_branch, title, body, *, draft=False: gh_calls.append(draft),
+        lambda base_branch, title, body, *, draft=False, **kwargs: gh_calls.append(draft),
     )
     monkeypatch.setattr(cli, "run", lambda cmd: run_calls.append(cmd))
     monkeypatch.setattr(

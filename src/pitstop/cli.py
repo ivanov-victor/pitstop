@@ -820,9 +820,9 @@ def ai_review(
                 report.record(
                     StageRecord(
                         name="review",
-                        status="passed",
+                        status="needs_review",
                         fix_attempts=fix_rounds,
-                        summary="AI review completed (-y)",
+                        summary="AI review ran (-y, findings not triaged)",
                     )
                 )
             return
@@ -896,7 +896,13 @@ def push_branch(base_branch: str = "main") -> None:
 
 
 def run_gh_pr_create(
-    base_branch: str, title: str, body: str, *, draft: bool = False
+    base_branch: str,
+    title: str,
+    body: str,
+    *,
+    draft: bool = False,
+    head_branch: str = "",
+    non_interactive: bool = False,
 ) -> None:
     """Создаёт PR через gh, передавая тело через временный файл (не занимая stdin)."""
     fd, tmp_name = tempfile.mkstemp(prefix="pitstop-pr-body-", suffix=".md")
@@ -915,10 +921,16 @@ def run_gh_pr_create(
             "--body-file",
             str(body_path),
         ]
+        if head_branch:
+            cmd.extend(["--head", head_branch])
         if draft:
             cmd.append("--draft")
+        run_kwargs: dict[str, object] = {}
+        if non_interactive:
+            run_kwargs["stdin"] = subprocess.DEVNULL
+            run_kwargs["env"] = {**os.environ, "GH_PROMPT_DISABLED": "1"}
         print(f"\n▶ {shlex.join(cmd)}")
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, **run_kwargs)
     finally:
         body_path.unlink(missing_ok=True)
 
@@ -942,12 +954,18 @@ def create_pr(
             )
             return
 
+        view_kwargs: dict[str, object] = {
+            "text": True,
+            "errors": "replace",
+            "capture_output": True,
+        }
+        if yes:
+            view_kwargs["stdin"] = subprocess.DEVNULL
+            view_kwargs["env"] = {**os.environ, "GH_PROMPT_DISABLED": "1"}
         view = subprocess.run(
             ["gh", "pr", "view", "--json", "url,state"],
-            text=True,
-            errors="replace",
-            capture_output=True,
             check=False,
+            **view_kwargs,
         )
         if view.returncode == 0:
             try:
@@ -1008,9 +1026,18 @@ def create_pr(
         print(f"\nℹ️ Режим --pr-preview: {pr_label} не отправлен на GitHub.")
         return
 
+    head_branch = git_ctx.get("head_branch") or report.head_branch
+
     if yes:
         print("\n🚀 Режим -y: создаю Draft PR..." if draft else "\n🚀 Режим -y: создаю PR...")
-        run_gh_pr_create(base_branch, pr_draft.title, pr_draft.body, draft=draft)
+        run_gh_pr_create(
+            base_branch,
+            pr_draft.title,
+            pr_draft.body,
+            draft=draft,
+            head_branch=head_branch,
+            non_interactive=True,
+        )
         return
 
     prompt_text = (
@@ -1030,7 +1057,13 @@ def create_pr(
             sys.exit("\nСоздание PR отменено пользователем.")
 
         if answer == "y":
-            run_gh_pr_create(base_branch, pr_draft.title, pr_draft.body, draft=draft)
+            run_gh_pr_create(
+                base_branch,
+                pr_draft.title,
+                pr_draft.body,
+                draft=draft,
+                head_branch=head_branch,
+            )
             return
         if answer == "e":
             pr_draft = edit_draft_in_editor(pr_draft)

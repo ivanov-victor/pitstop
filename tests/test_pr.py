@@ -430,18 +430,28 @@ def test_render_verification_section_localizes_skip_and_disabled_summaries():
         pr.StageRecord(name="test", status="skipped", summary="disabled in .pitstop.toml")
     )
     report.record(
-        pr.StageRecord(name="review", status="passed", summary="AI review completed (-y)")
+        pr.StageRecord(
+            name="review",
+            status="needs_review",
+            summary="AI review ran (-y, findings not triaged)",
+        )
     )
 
     section_ru = pr.render_verification_section(report, lang="ru")
     assert "пропущена (--skip)" in section_ru
     assert "отключена в .pitstop.toml" in section_ru
-    assert "AI-ревью выполнено (-y)" in section_ru
+    assert "❗ требует проверки" in section_ru
+    assert "AI-ревью запущено (-y), замечания не разобраны" in section_ru
+    review_line_ru = next(line for line in section_ru.splitlines() if "`review`" in line)
+    assert "✅" not in review_line_ru
 
     section_en = pr.render_verification_section(report, lang="en")
     assert "skipped via --skip" in section_en
     assert "disabled in .pitstop.toml" in section_en
-    assert "AI review completed (-y)" in section_en
+    assert "❗ needs review" in section_en
+    assert "AI review ran (-y, findings not triaged)" in section_en
+    review_line_en = next(line for line in section_en.splitlines() if "`review`" in line)
+    assert "✅" not in review_line_en
 
 
 def test_resolve_pr_draft_precedence():
