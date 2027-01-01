@@ -46,7 +46,6 @@ PROTECTED_BRANCHES = ("main", "master")
 MAX_CONTEXT_CHARS = 100_000
 AGENT_TIMEOUT_SECONDS = 330
 AGY_PRINT_TIMEOUT = "5m"
-DEFAULT_YES_REVIEW_ROUNDS = 1
 DIFF_EXCLUDES = (
     ":(exclude)*.lock",
     ":(exclude)package-lock.json",
@@ -774,11 +773,11 @@ def resolve_max_review_rounds(
     requested: int | None, *, max_fix: int, yes: bool = False
 ) -> int:
     """Определяет максимум раундов автоисправления на стадии review."""
-    if max_fix <= 0:
+    if max_fix <= 0 or yes:
         return 0
     if requested is not None:
         return max(0, requested)
-    return DEFAULT_YES_REVIEW_ROUNDS if yes else max_fix
+    return max_fix
 
 
 def _prompt_review_action(prompt_text: str) -> str:
@@ -1286,7 +1285,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-review-rounds",
         type=int,
         default=None,
-        help="Максимум раундов автоисправления на стадии review (по умолчанию 1 при -y, иначе --max-fix; 0 отключает)",
+        help="Максимум раундов автоисправления на стадии review (по умолчанию --max-fix; 0 отключает; в режиме -y не применяется)",
     )
     run_parser.add_argument(
         "--agent",
@@ -1408,9 +1407,7 @@ def _resolve_run_agents(
             optional=False,
         )
     elif (
-        "review" in active_stages
-        and not getattr(args, "yes", False)
-        and effective_review_rounds > 0
+        "review" in active_stages and effective_review_rounds > 0
     ) or "pr" in active_stages:
         default_agents = resolve_agent_chain(
             args.agent,
@@ -1498,6 +1495,11 @@ def main() -> None:
     max_review_rounds = resolve_max_review_rounds(
         args.max_review_rounds, max_fix=max_fix, yes=args.yes
     )
+    if args.yes and args.max_review_rounds is not None and args.max_review_rounds > 0:
+        print(
+            "\n⚠️ В режиме -y автоисправление review не запускается — "
+            "--max-review-rounds проигнорирован."
+        )
     cli_skip = parse_skip_stages(args.skip)
 
     try:
@@ -1560,7 +1562,6 @@ def main() -> None:
         or ("test" in active_stages)
         or (
             "review" in active_stages
-            and not args.yes
             and max_review_rounds > 0
             and ("lint" not in skip_stages or "test" not in skip_stages)
         )

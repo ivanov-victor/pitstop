@@ -2357,9 +2357,10 @@ def test_main_final_message_reflects_needs_review(monkeypatch, tmp_path: Path, c
 
 def test_resolve_max_review_rounds():
     assert cli.resolve_max_review_rounds(None, max_fix=2, yes=False) == 2
-    assert cli.resolve_max_review_rounds(None, max_fix=2, yes=True) == 1
+    assert cli.resolve_max_review_rounds(None, max_fix=2, yes=True) == 0
+    assert cli.resolve_max_review_rounds(3, max_fix=2, yes=True) == 0
     assert cli.resolve_max_review_rounds(0, max_fix=2, yes=False) == 0
-    assert cli.resolve_max_review_rounds(3, max_fix=2, yes=True) == 3
+    assert cli.resolve_max_review_rounds(3, max_fix=2, yes=False) == 3
     assert cli.resolve_max_review_rounds(-2, max_fix=2, yes=False) == 0
     assert cli.resolve_max_review_rounds(3, max_fix=0, yes=False) == 0
 
@@ -2479,9 +2480,9 @@ def test_ai_review_skips_rechecks_when_fixer_makes_no_edits(
 
 
 @pytest.mark.parametrize(
-    ("argv", "expected_rounds"),
+    ("argv", "expected_rounds", "expect_warning"),
     [
-        (["pitstop", "run", "--from", "review", "--local", "-y"], 1),
+        (["pitstop", "run", "--from", "review", "--local", "-y"], 0, False),
         (
             [
                 "pitstop",
@@ -2493,7 +2494,8 @@ def test_ai_review_skips_rechecks_when_fixer_makes_no_edits(
                 "--max-review-rounds",
                 "3",
             ],
-            3,
+            0,
+            True,
         ),
         (
             [
@@ -2507,12 +2509,26 @@ def test_ai_review_skips_rechecks_when_fixer_makes_no_edits(
                 "3",
             ],
             0,
+            False,
         ),
-        (["pitstop", "run", "--from", "review", "--local"], 2),
+        (["pitstop", "run", "--from", "review", "--local"], 2, False),
+        (
+            [
+                "pitstop",
+                "run",
+                "--from",
+                "review",
+                "--local",
+                "--max-review-rounds",
+                "3",
+            ],
+            3,
+            False,
+        ),
     ],
 )
 def test_main_passes_resolved_max_review_rounds_and_skips_config_when_zero(
-    monkeypatch, tmp_path: Path, argv, expected_rounds
+    monkeypatch, tmp_path: Path, capsys, argv, expected_rounds, expect_warning
 ):
     seen = []
     monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
@@ -2529,14 +2545,19 @@ def test_main_passes_resolved_max_review_rounds_and_skips_config_when_zero(
             kwargs.get("max_review_rounds")
         ),
     )
-    if expected_rounds > 0 and "-y" not in argv:
+    if expected_rounds > 0:
         (tmp_path / cli.CONFIG_FILENAME).write_text(
             '[pipeline]\nskip = ["lint", "test"]\n', encoding="utf-8"
         )
 
     monkeypatch.setattr(sys, "argv", argv)
     cli.main()
+    out = capsys.readouterr().out
     assert seen == [expected_rounds]
+    if expect_warning:
+        assert "--max-review-rounds проигнорирован" in out
+    else:
+        assert "--max-review-rounds проигнорирован" not in out
 
     # Explicit --max-review-rounds 0 does not require .pitstop.toml
     seen.clear()
