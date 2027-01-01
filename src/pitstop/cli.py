@@ -901,7 +901,6 @@ def run_gh_pr_create(
     body: str,
     *,
     draft: bool = False,
-    head_branch: str = "",
     non_interactive: bool = False,
 ) -> None:
     """Создаёт PR через gh, передавая тело через временный файл (не занимая stdin)."""
@@ -921,8 +920,6 @@ def run_gh_pr_create(
             "--body-file",
             str(body_path),
         ]
-        if head_branch:
-            cmd.extend(["--head", head_branch])
         if draft:
             cmd.append("--draft")
         run_kwargs: dict[str, object] = {}
@@ -1026,8 +1023,6 @@ def create_pr(
         print(f"\nℹ️ Режим --pr-preview: {pr_label} не отправлен на GitHub.")
         return
 
-    head_branch = git_ctx.get("head_branch") or report.head_branch
-
     if yes:
         print("\n🚀 Режим -y: создаю Draft PR..." if draft else "\n🚀 Режим -y: создаю PR...")
         run_gh_pr_create(
@@ -1035,7 +1030,6 @@ def create_pr(
             pr_draft.title,
             pr_draft.body,
             draft=draft,
-            head_branch=head_branch,
             non_interactive=True,
         )
         return
@@ -1062,7 +1056,6 @@ def create_pr(
                 pr_draft.title,
                 pr_draft.body,
                 draft=draft,
-                head_branch=head_branch,
             )
             return
         if answer == "e":
@@ -1577,7 +1570,10 @@ def main() -> None:
                 f"Продолжить после правки: pitstop run --from {name}"
             )
 
-    print("\n✅ Все стадии пройдены.")
+    if any(stage.status == "needs_review" for stage in report.stages):
+        print("\n⚠️ Пайплайн завершён, но AI-ревью требует ручной проверки замечаний.")
+    else:
+        print("\n✅ Все стадии пройдены.")
     if (args.local or args.pr_preview) and has_uncommitted_changes():
         print("\n💡 Есть незакоммиченные автоправки — проверь их через 'git diff' и закоммить.")
 

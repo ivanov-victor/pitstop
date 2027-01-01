@@ -2113,7 +2113,6 @@ def test_run_gh_pr_create_draft_flag(monkeypatch):
         "feat: draft",
         "body",
         draft=True,
-        head_branch="feat/headless",
         non_interactive=True,
     )
 
@@ -2123,8 +2122,7 @@ def test_run_gh_pr_create_draft_flag(monkeypatch):
     assert "env" not in calls[0][1]
 
     assert "--draft" in calls[1][0]
-    head_idx = calls[1][0].index("--head")
-    assert calls[1][0][head_idx + 1] == "feat/headless"
+    assert "--head" not in calls[1][0]
     assert calls[1][1]["stdin"] is subprocess.DEVNULL
     assert calls[1][1]["env"]["GH_PROMPT_DISABLED"] == "1"
 
@@ -2163,8 +2161,8 @@ def test_create_pr_yes_creates_without_input(monkeypatch, draft_flag):
     monkeypatch.setattr(
         cli,
         "run_gh_pr_create",
-        lambda base_branch, title, body, *, draft=False, head_branch="", non_interactive=False: gh_calls.append(
-            (base_branch, title, draft, head_branch, non_interactive)
+        lambda base_branch, title, body, *, draft=False, non_interactive=False: gh_calls.append(
+            (base_branch, title, draft, non_interactive)
         ),
     )
     monkeypatch.setattr(
@@ -2175,7 +2173,7 @@ def test_create_pr_yes_creates_without_input(monkeypatch, draft_flag):
     cli.create_pr(yes=True, draft=draft_flag)
     assert view_kwargs[0][1]["stdin"] is subprocess.DEVNULL
     assert view_kwargs[0][1]["env"]["GH_PROMPT_DISABLED"] == "1"
-    assert gh_calls == [("main", "feat: headless", draft_flag, "feat/headless", True)]
+    assert gh_calls == [("main", "feat: headless", draft_flag, True)]
 
 
 def test_create_pr_preview_only_with_yes_and_draft_skips_gh_and_input(
@@ -2305,3 +2303,49 @@ def test_main_resolves_yes_and_pr_draft(
 
     cli.main()
     assert captured == [(expected_yes, expected_draft)]
+
+
+def test_main_final_message_reflects_needs_review(monkeypatch, tmp_path: Path, capsys):
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        '[pipeline]\nskip = ["lint", "test"]\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli, "resolve_agent_chain", lambda *args, **kwargs: ("agy",))
+
+    def fake_review_needs(max_fix, base, agent, report=None, **kwargs):
+        if report is not None:
+            report.record(
+                pr.StageRecord(
+                    name="review",
+                    status="needs_review",
+                    summary="AI review ran (-y, findings not triaged)",
+                )
+            )
+
+    monkeypatch.setattr(cli, "ai_review", fake_review_needs)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "review", "--local", "-y"])
+    cli.main()
+    out_needs = capsys.readouterr().out
+    assert "AI-ревью требует ручной проверки" in out_needs
+    assert "Все стадии пройдены" not in out_needs
+
+    def fake_review_passed(max_fix, base, agent, report=None, **kwargs):
+        if report is not None:
+            report.record(
+                pr.StageRecord(
+                    name="review",
+                    status="passed",
+                    summary="AI review approved",
+                )
+            )
+
+    monkeypatch.setattr(cli, "ai_review", fake_review_passed)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "--from", "review", "--local"])
+    cli.main()
+    out_ok = capsys.readouterr().out
+    assert "Все стадии пройдены" in out_ok
