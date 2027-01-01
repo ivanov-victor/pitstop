@@ -46,7 +46,7 @@ class StageRecord:
     """Фактический результат выполнения одной стадии пайплайна."""
 
     name: str
-    status: str  # "passed" | "skipped" | "not_run"
+    status: str  # "passed" | "needs_review" | "skipped" | "not_run"
     command: str = ""
     fix_attempts: int = 0
     summary: str = ""
@@ -108,6 +108,26 @@ def resolve_pr_lang(
             f"\n❌ Неизвестный язык PR '{lang}'. Доступны: {', '.join(PR_LANGS)}."
         )
     return lang
+
+
+def resolve_pr_draft(
+    *,
+    draft: bool = False,
+    ready: bool = False,
+    yes: bool = False,
+    repo_draft: bool | None = None,
+    user_draft: bool | None = None,
+) -> bool:
+    """Определяет статус Draft PR: --draft / --ready > .pitstop.toml > user config > -y > False."""
+    if draft:
+        return True
+    if ready:
+        return False
+    if repo_draft is not None:
+        return repo_draft
+    if user_draft is not None:
+        return user_draft
+    return yes
 
 
 def extract_command_summary(cmd: str, output: str) -> str:
@@ -342,11 +362,13 @@ def _format_stage_status(status: str, lang: str) -> str:
     if lang == "ru":
         return {
             "passed": "✅ пройдена",
+            "needs_review": "❗ требует проверки",
             "skipped": "⏭ пропущена",
             "not_run": "⚪ не запускалась",
         }.get(status, status)
     return {
         "passed": "✅ passed",
+        "needs_review": "❗ needs review",
         "skipped": "⏭ skipped",
         "not_run": "⚪ not run",
     }.get(status, status)
@@ -358,6 +380,8 @@ def _localize_stage_summary(summary: str, lang: str) -> str:
         return summary
     if summary == "AI review approved":
         return "AI-ревью подтверждено"
+    if summary == "AI review ran (-y, findings not triaged)":
+        return "AI-ревью запущено (-y), замечания не разобраны"
     if summary == "skipped via --skip":
         return "пропущена (--skip)"
     if summary == "disabled in .pitstop.toml":

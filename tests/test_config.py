@@ -30,7 +30,29 @@ def test_load_config_valid_full_and_partial(tmp_path: Path):
     assert loaded.commands.resolve_lint(0) == "uv run ruff check ."
     assert loaded.commands.resolve_lint(2) == "uv run ruff check --fix ."
     assert loaded.pr.lang == "ru"
+    assert loaded.pr.draft is None
     assert loaded.pipeline.skip == frozenset({"rebase", "review"})
+
+    cfg_file.write_text(
+        "[pr]\n"
+        "draft = true\n",
+        encoding="utf-8",
+    )
+    loaded = config.load_config(tmp_path)
+    assert loaded is not None
+    assert loaded.pr.lang is None
+    assert loaded.pr.draft is True
+
+    cfg_file.write_text(
+        "[pr]\n"
+        'lang = "en"\n'
+        "draft = false\n",
+        encoding="utf-8",
+    )
+    loaded = config.load_config(tmp_path)
+    assert loaded is not None
+    assert loaded.pr.lang == "en"
+    assert loaded.pr.draft is False
 
     cfg_file.write_text('[commands]\nlint = "make lint"\n', encoding="utf-8")
     loaded = config.load_config(tmp_path)
@@ -115,6 +137,8 @@ def test_load_config_missing_required_vs_optional(tmp_path: Path):
         '[pr]\nextra = "x"\n',
         '[pr]\nlang = "fr"\n',
         "[pr]\nlang = 123\n",
+        '[pr]\ndraft = "true"\n',
+        "[pr]\ndraft = 1\n",
         'pipeline = "not-a-table"\n',
         '[pipeline]\nextra = []\n',
         '[pipeline]\nskip = "rebase"\n',
@@ -138,6 +162,7 @@ def test_render_init_template_detects_project_type_and_parses(tmp_path: Path):
     assert 'lint_fix = "uv run ruff check --fix ."' in uv_tpl
     assert 'test = "uv run pytest"' in uv_tpl
     assert '\n[pr]\n# lang = "en"\n' in uv_tpl
+    assert "# draft = true" in uv_tpl
     assert "Default:" not in uv_tpl
     assert "= false" not in uv_tpl
     assert '\n[pipeline]\n# skip = ["rebase", "review"]\n' in uv_tpl
@@ -345,6 +370,12 @@ def test_load_user_config_missing_empty_and_valid(tmp_path: Path):
     assert loaded.agents.default == ("agy", "codex")
     assert loaded.agents.review == ("codex", "agy")
     assert loaded.pr.lang == "ru"
+    assert loaded.pr.draft is None
+
+    cfg_path.write_text("[pr]\ndraft = true\n", encoding="utf-8")
+    loaded_draft = config.load_user_config(cfg_path)
+    assert loaded_draft is not None
+    assert loaded_draft.pr.draft is True
 
 
 @pytest.mark.parametrize(
@@ -359,6 +390,8 @@ def test_load_user_config_missing_empty_and_valid(tmp_path: Path):
         '[agents]\nreview = ["unknown"]\n',
         "[agents]\nreview = [123]\n",
         '[pr]\nlang = "de"\n',
+        '[pr]\ndraft = "yes"\n',
+        "[pr]\ndraft = 0\n",
     ],
 )
 def test_load_user_config_rejects_invalid_content(tmp_path: Path, content: str):
@@ -384,11 +417,13 @@ def test_init_user_config_creates_parents_options_commented_and_respects_force(
     assert '# default = ["agy", "codex"]' in text
     assert '# review = ["codex", "agy"]' in text
     assert '# lang = "en"' in text
+    assert "# draft = true" in text
     loaded = config.load_user_config(created)
     assert loaded is not None
     assert loaded.agents.default == ()
     assert loaded.agents.review == ()
     assert loaded.pr.lang is None
+    assert loaded.pr.draft is None
 
     with pytest.raises(config.ConfigError) as exc_info:
         config.init_user_config(cfg_path, force=False)
