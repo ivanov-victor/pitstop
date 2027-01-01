@@ -46,6 +46,7 @@ PROTECTED_BRANCHES = ("main", "master")
 MAX_CONTEXT_CHARS = 100_000
 AGENT_TIMEOUT_SECONDS = 330
 AGY_PRINT_TIMEOUT = "5m"
+DEFAULT_YES_REVIEW_ROUNDS = 1
 DIFF_EXCLUDES = (
     ":(exclude)*.lock",
     ":(exclude)package-lock.json",
@@ -769,6 +770,30 @@ def get_diff(base_branch: str = "main") -> str:
     )
 
 
+def resolve_max_review_rounds(
+    requested: int | None, *, max_fix: int, yes: bool = False
+) -> int:
+    """Определяет максимум раундов автоисправления на стадии review."""
+    if max_fix <= 0:
+        return 0
+    if requested is not None:
+        return max(0, requested)
+    return DEFAULT_YES_REVIEW_ROUNDS if yes else max_fix
+
+
+def _prompt_review_action(prompt_text: str) -> str:
+    """Читает выбор пользователя на стадии review с обработкой EOF/Ctrl+C."""
+    try:
+        return input(prompt_text).strip().lower()
+    except EOFError:
+        sys.exit(
+            "\nОстановлено на стадии review: нет интерактивного ввода. "
+            "Запусти в обычном терминале."
+        )
+    except KeyboardInterrupt:
+        sys.exit("\nОстановлено пользователем на стадии review.")
+
+
 def ai_review(
     max_fix_attempts: int = 2,
     base_branch: str = "main",
@@ -779,6 +804,7 @@ def ai_review(
     commands: CommandsConfig | None = None,
     fix_agent: str | Sequence[str] | None = None,
     yes: bool = False,
+    max_review_rounds: int | None = None,
 ) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
     review_agents = _normalize_agents(agent)
@@ -787,6 +813,9 @@ def ai_review(
     fix_agents = _normalize_agents(fix_agent) if fix_agent is not None else review_agents
     review_prompt = (
         "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
+    )
+    effective_review_rounds = resolve_max_review_rounds(
+        max_review_rounds, max_fix=max_fix_attempts, yes=yes
     )
     fix_rounds = 0
 
@@ -799,6 +828,7 @@ def ai_review(
                     StageRecord(
                         name="review",
                         status="skipped",
+                        fix_attempts=fix_rounds,
                         summary=f"no changes vs origin/{base_branch}",
                     )
                 )
@@ -827,27 +857,27 @@ def ai_review(
                 )
             return
 
-        if max_fix_attempts > 0 and not fix_agents:
+        can_fix = effective_review_rounds > 0 and fix_rounds < effective_review_rounds
+        if can_fix and not fix_agents:
             print(
                 "\n⚠️ Автоисправление (f) недоступно: "
                 "агент из [agents] default не найден в PATH."
             )
             prompt_text = "\nДальше? [y — продолжить / N — стоп]: "
-        elif max_fix_attempts > 0:
+        elif can_fix:
             prompt_text = (
-                f"\nДальше? [y — продолжить / f — исправить через {fix_agents[0]} / N — стоп]: "
+                f"\nДальше? [y — продолжить / f — исправить через {fix_agents[0]} "
+                f"({fix_rounds + 1}/{effective_review_rounds}) / N — стоп]: "
             )
         else:
+            if effective_review_rounds > 0 and fix_rounds >= effective_review_rounds:
+                print(
+                    f"\n⚠️ Достигнут лимит раундов автоисправления review "
+                    f"({fix_rounds}/{effective_review_rounds})."
+                )
             prompt_text = "\nДальше? [y — продолжить / N — стоп]: "
-        try:
-            answer = input(prompt_text).strip().lower()
-        except EOFError:
-            sys.exit(
-                "\nОстановлено на стадии review: нет интерактивного ввода. "
-                "Запусти в обычном терминале."
-            )
-        except KeyboardInterrupt:
-            sys.exit("\nОстановлено пользователем на стадии review.")
+
+        answer = _prompt_review_action(prompt_text)
 
         if answer == "y":
             if report is not None:
@@ -861,20 +891,49 @@ def ai_review(
                 )
             return
 
-        if answer == "f" and max_fix_attempts > 0:
+        if answer == "f" and can_fix:
             if not fix_agents:
                 sys.exit(
                     "\n❌ Агент для исправлений не найден — "
                     "проверь [agents] default в ~/.config/pitstop/config.toml или передай --agent."
                 )
-            fix_rounds += 1
+            print(
+                f"\n🔧 Раунд автоисправления review "
+                f"{fix_rounds + 1}/{effective_review_rounds} через {fix_agents[0]}..."
+            )
             fix_prompt = (
                 "По результатам код-ревью ниже исправь только реальные баги и риски "
                 "минимальными правками в файлах проекта. "
                 "Не запускай shell-команды самостоятельно.\n\n"
                 f"{review}"
             )
-            run_agent_with_fallback(fix_prompt, agents=fix_agents, allow_edits=True)
+            before = _get_worktree_fingerprint()
+            used_agent, _ = run_agent_with_fallback(
+                fix_prompt, agents=fix_agents, allow_edits=True
+            )
+            after = _get_worktree_fingerprint()
+            if before is not None and after == before:
+                print(
+                    f"\n⚠️ Агент '{used_agent}' не внёс правок в файлы — "
+                    "повторный запуск проверок и AI-ревью пропущен."
+                )
+                follow_up = _prompt_review_action(
+                    "\nДальше? [y — продолжить / N — стоп]: "
+                )
+                if follow_up == "y":
+                    if report is not None:
+                        report.record(
+                            StageRecord(
+                                name="review",
+                                status="passed",
+                                fix_attempts=fix_rounds,
+                                summary="AI review approved",
+                            )
+                        )
+                    return
+                sys.exit("Остановлено пользователем на стадии review.")
+
+            fix_rounds += 1
             if "lint" not in skip_stages:
                 _run_lint_stage(max_fix_attempts, fix_agents, report, commands=commands)
             if "test" not in skip_stages:
@@ -1117,6 +1176,7 @@ def build_stages(
     review_agent: str | Sequence[str] | None = None,
     yes: bool = False,
     pr_draft: bool = False,
+    max_review_rounds: int | None = None,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     active_agents = _normalize_agents(agent)
@@ -1156,6 +1216,7 @@ def build_stages(
                 commands=commands,
                 fix_agent=active_agent_arg,
                 yes=yes,
+                max_review_rounds=max_review_rounds,
             ),
         ),
         ("push", lambda: push_branch(base_branch)),
@@ -1220,6 +1281,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="Максимум попыток автоисправления на стадию (по умолчанию 2)",
+    )
+    run_parser.add_argument(
+        "--max-review-rounds",
+        type=int,
+        default=None,
+        help="Максимум раундов автоисправления на стадии review (по умолчанию 1 при -y, иначе --max-fix; 0 отключает)",
     )
     run_parser.add_argument(
         "--agent",
@@ -1313,6 +1380,8 @@ def _resolve_run_agents(
     max_fix: int,
     commands: CommandsConfig | None,
     user_agents: tuple[tuple[str, ...], tuple[str, ...]] = ((), ()),
+    *,
+    max_review_rounds: int | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Определяет цепочки агентов (default_agents, review_agents) для активных стадий."""
     default_priority, review_priority = user_agents
@@ -1327,6 +1396,9 @@ def _resolve_run_agents(
     )
     need_default_required = max_fix > 0 and (lint_runs or test_runs)
     need_review = "review" in active_stages
+    effective_review_rounds = (
+        max_fix if max_review_rounds is None else max_review_rounds
+    )
 
     if need_default_required or args.agent:
         default_agents = resolve_agent_chain(
@@ -1335,7 +1407,11 @@ def _resolve_run_agents(
             priority=effective_default_prio,
             optional=False,
         )
-    elif ("review" in active_stages and max_fix > 0) or "pr" in active_stages:
+    elif (
+        "review" in active_stages
+        and not getattr(args, "yes", False)
+        and effective_review_rounds > 0
+    ) or "pr" in active_stages:
         default_agents = resolve_agent_chain(
             args.agent,
             env_var="PITSTOP_AGENT",
@@ -1419,6 +1495,9 @@ def main() -> None:
         else ((), ())
     )
     max_fix = 0 if args.no_fix else max(0, args.max_fix)
+    max_review_rounds = resolve_max_review_rounds(
+        args.max_review_rounds, max_fix=max_fix, yes=args.yes
+    )
     cli_skip = parse_skip_stages(args.skip)
 
     try:
@@ -1443,7 +1522,12 @@ def main() -> None:
     ):
         pre_commands = pre_config.commands if pre_config is not None else None
         _resolve_run_agents(
-            args, pre_active_stages, max_fix, pre_commands, user_agents
+            args,
+            pre_active_stages,
+            max_fix,
+            pre_commands,
+            user_agents,
+            max_review_rounds=max_review_rounds,
         )
 
     ran_rebase = False
@@ -1476,7 +1560,8 @@ def main() -> None:
         or ("test" in active_stages)
         or (
             "review" in active_stages
-            and max_fix > 0
+            and not args.yes
+            and max_review_rounds > 0
             and ("lint" not in skip_stages or "test" not in skip_stages)
         )
     )
@@ -1501,7 +1586,12 @@ def main() -> None:
     )
 
     default_agents, review_agents = _resolve_run_agents(
-        args, active_stages, max_fix, commands, user_agents
+        args,
+        active_stages,
+        max_fix,
+        commands,
+        user_agents,
+        max_review_rounds=max_review_rounds,
     )
 
     started = False
@@ -1517,6 +1607,7 @@ def main() -> None:
         review_agent=_collapse_agents(review_agents),
         yes=args.yes,
         pr_draft=pr_draft,
+        max_review_rounds=max_review_rounds,
     ):
         if name == args.start_from:
             started = True

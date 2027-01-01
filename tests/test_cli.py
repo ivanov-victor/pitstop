@@ -147,8 +147,10 @@ def test_ai_review_fix_then_continue(monkeypatch):
     agy_calls = []
     fix_cmds = []
     answers = iter(["f", "y"])
+    fingerprints = iter(["state-0", "state-1"])
 
     monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()")
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
 
     def fake_run_agent(prompt, *, agent="agy", allow_edits=False, capture=False):
         agy_calls.append((prompt, agent, allow_edits, capture))
@@ -1464,6 +1466,7 @@ def test_main_uses_configured_commands_and_handles_disabled_and_skip(
 def test_ai_review_fix_respects_skip_stages_and_commands(monkeypatch):
     fix_cmds = []
     answers = iter(["f", "y"])
+    fingerprints = iter(["state-0", "state-1"])
     commands = cli.CommandsConfig(
         lint="make lint",
         lint_fix="make lint-fix",
@@ -1473,6 +1476,7 @@ def test_ai_review_fix_respects_skip_stages_and_commands(monkeypatch):
     monkeypatch.setattr(
         cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()"
     )
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
     monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: "Fix me")
     monkeypatch.setattr(
         cli,
@@ -2349,3 +2353,198 @@ def test_main_final_message_reflects_needs_review(monkeypatch, tmp_path: Path, c
     cli.main()
     out_ok = capsys.readouterr().out
     assert "Все стадии пройдены" in out_ok
+
+
+def test_resolve_max_review_rounds():
+    assert cli.resolve_max_review_rounds(None, max_fix=2, yes=False) == 2
+    assert cli.resolve_max_review_rounds(None, max_fix=2, yes=True) == 1
+    assert cli.resolve_max_review_rounds(0, max_fix=2, yes=False) == 0
+    assert cli.resolve_max_review_rounds(3, max_fix=2, yes=True) == 3
+    assert cli.resolve_max_review_rounds(-2, max_fix=2, yes=False) == 0
+    assert cli.resolve_max_review_rounds(3, max_fix=0, yes=False) == 0
+
+
+def test_build_parser_max_review_rounds():
+    parser = cli.build_parser()
+    assert parser.parse_args(["run"]).max_review_rounds is None
+    assert parser.parse_args(["run", "--max-review-rounds", "0"]).max_review_rounds == 0
+    assert parser.parse_args(["run", "--max-review-rounds", "3"]).max_review_rounds == 3
+
+
+def test_ai_review_enforces_max_review_rounds_limit(monkeypatch, capsys):
+    prompts = []
+    fix_cmds = []
+    fingerprints = iter(["state-0", "state-1"])
+    answers = iter(["f", "f"])
+
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()"
+    )
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fingerprints))
+    monkeypatch.setattr(cli, "run_agent", lambda *args, **kwargs: "Still needs fix")
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts=2, agent="agy": fix_cmds.append(cmd),
+    )
+    monkeypatch.setattr(
+        "builtins.input", lambda p: prompts.append(p) or next(answers)
+    )
+
+    with pytest.raises(SystemExit):
+        cli.ai_review(max_fix_attempts=2, agent="agy", max_review_rounds=1)
+
+    assert len(prompts) == 2
+    assert "(1/1)" in prompts[0]
+    assert "f —" not in prompts[1]
+    assert fix_cmds == [cli.LINT_FIX_CMD, cli.TEST_CMD]
+    assert "лимит раундов автоисправления review (1/1)" in capsys.readouterr().out
+
+    # Continuing with 'y' at the limit records fix_attempts == 1
+    prompts.clear()
+    fingerprints = iter(["state-0", "state-1"])
+    answers = iter(["f", "y"])
+    report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(
+        max_fix_attempts=2, agent="agy", report=report, max_review_rounds=1
+    )
+    rec = report.get("review")
+    assert rec is not None
+    assert rec.status == "passed"
+    assert rec.fix_attempts == 1
+
+
+def test_ai_review_zero_review_rounds_hides_and_rejects_f(monkeypatch):
+    prompts = []
+    agent_calls = []
+
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+x"
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: agent_calls.append(kwargs) or "Some review",
+    )
+    monkeypatch.setattr("builtins.input", lambda p: prompts.append(p) or "f")
+
+    with pytest.raises(SystemExit):
+        cli.ai_review(max_fix_attempts=2, max_review_rounds=0)
+
+    assert len(prompts) == 1
+    assert "f —" not in prompts[0]
+    assert len(agent_calls) == 1
+
+
+@pytest.mark.parametrize("follow_up", ["y", "n"])
+def test_ai_review_skips_rechecks_when_fixer_makes_no_edits(
+    monkeypatch, capsys, follow_up
+):
+    agent_calls = []
+    fix_cmds = []
+    answers = iter(["f", follow_up])
+
+    monkeypatch.setattr(
+        cli, "get_diff", lambda base_branch="main": "diff --git a/x.py b/x.py\n+bad()"
+    )
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: "same-hash")
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: agent_calls.append(kwargs) or "Bug note",
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts=2, agent="agy": fix_cmds.append(cmd),
+    )
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    report = pr.PipelineReport(base_branch="main")
+    if follow_up == "y":
+        cli.ai_review(max_fix_attempts=2, agent="agy", report=report)
+        rec = report.get("review")
+        assert rec is not None
+        assert rec.status == "passed"
+        assert rec.fix_attempts == 0
+    else:
+        with pytest.raises(SystemExit):
+            cli.ai_review(max_fix_attempts=2, agent="agy", report=report)
+
+    assert len(agent_calls) == 2
+    assert agent_calls[0]["allow_edits"] is False
+    assert agent_calls[1]["allow_edits"] is True
+    assert fix_cmds == []
+    assert "не внёс правок в файлы" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_rounds"),
+    [
+        (["pitstop", "run", "--from", "review", "--local", "-y"], 1),
+        (
+            [
+                "pitstop",
+                "run",
+                "--from",
+                "review",
+                "--local",
+                "-y",
+                "--max-review-rounds",
+                "3",
+            ],
+            3,
+        ),
+        (
+            [
+                "pitstop",
+                "run",
+                "--from",
+                "review",
+                "--local",
+                "--no-fix",
+                "--max-review-rounds",
+                "3",
+            ],
+            0,
+        ),
+        (["pitstop", "run", "--from", "review", "--local"], 2),
+    ],
+)
+def test_main_passes_resolved_max_review_rounds_and_skips_config_when_zero(
+    monkeypatch, tmp_path: Path, argv, expected_rounds
+):
+    seen = []
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli, "resolve_agent_chain", lambda *args, **kwargs: ("agy",))
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda max_fix, base, agent, **kwargs: seen.append(
+            kwargs.get("max_review_rounds")
+        ),
+    )
+    if expected_rounds > 0 and "-y" not in argv:
+        (tmp_path / cli.CONFIG_FILENAME).write_text(
+            '[pipeline]\nskip = ["lint", "test"]\n', encoding="utf-8"
+        )
+
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    assert seen == [expected_rounds]
+
+    # Explicit --max-review-rounds 0 does not require .pitstop.toml
+    seen.clear()
+    (tmp_path / cli.CONFIG_FILENAME).unlink(missing_ok=True)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "review", "--max-review-rounds", "0", "--local"],
+    )
+    cli.main()
+    assert seen == [0]
