@@ -2640,18 +2640,35 @@ def test_auto_commit_autofixes_real_git_repo(tmp_path: Path, monkeypatch):
     (tmp_path / "helper.py").write_text("y = 3\n", encoding="utf-8")
     with pytest.raises(SystemExit) as exc_info:
         cli.auto_commit_autofixes()
-    assert "неотслеживаемые файлы" in str(exc_info.value)
-    assert "helper.py" in str(exc_info.value)
+    msg = str(exc_info.value)
+    assert "Обнаружены новые файлы" in msg
+    assert "helper.py" in msg
+    assert "добавь и закоммить нужные файлы вручную" in msg
     status_out = subprocess.check_output(
         ["git", "status", "--porcelain"], text=True
     )
     assert "?? helper.py" in status_out
 
+    # Staged new file (git add) -> still fails closed without committing
+    commits_before = subprocess.check_output(
+        ["git", "rev-list", "--count", "HEAD"], text=True
+    ).strip()
+    subprocess.run(["git", "add", "helper.py"], check=True)
+    with pytest.raises(SystemExit) as exc_info:
+        cli.auto_commit_autofixes()
+    msg_staged = str(exc_info.value)
+    assert "Обнаружены новые файлы" in msg_staged
+    assert "helper.py" in msg_staged
+    commits_after = subprocess.check_output(
+        ["git", "rev-list", "--count", "HEAD"], text=True
+    ).strip()
+    assert commits_after == commits_before
+
 
 def test_auto_commit_autofixes_exits_when_unstaged_or_dirty_after_commit(monkeypatch):
     dirty_states = iter([True, True])
     monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: next(dirty_states))
-    monkeypatch.setattr(cli, "list_untracked_files", list)
+    monkeypatch.setattr(cli, "list_new_files", list)
     monkeypatch.setattr(cli, "_run_non_interactive", lambda cmd: None)
     monkeypatch.setattr(
         cli.subprocess,
@@ -2715,7 +2732,7 @@ def test_push_branch_auto_commit_and_non_interactive(monkeypatch):
     assert recorded[0][1]["timeout"] == cli.GIT_NON_INTERACTIVE_TIMEOUT_SECONDS
     assert recorded[0][1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
     assert recorded[0][1]["env"]["GCM_INTERACTIVE"] == "never"
-    assert recorded[0][1]["env"]["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+    assert "GIT_SSH_COMMAND" not in recorded[0][1]["env"]
 
     # Respects existing custom GIT_SSH_COMMAND
     monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i /custom/key")

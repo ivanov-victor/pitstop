@@ -80,7 +80,6 @@ def _run_non_interactive(
         "GIT_TERMINAL_PROMPT": "0",
         "GCM_INTERACTIVE": "never",
     }
-    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     print(f"\n▶ {shlex.join(cmd)}")
     try:
         subprocess.run(
@@ -985,30 +984,35 @@ def should_auto_commit(
     return bool(active_stages & {"lint", "test", "review"})
 
 
-def list_untracked_files() -> list[str]:
-    """Возвращает список неотслеживаемых (неигнорируемых) файлов в рабочем дереве."""
-    output = subprocess.check_output(
+def list_new_files() -> list[str]:
+    """Возвращает новые (неотслеживаемые и добавленные в индекс) файлы в рабочем дереве."""
+    untracked = subprocess.check_output(
         ["git", "ls-files", "--others", "--exclude-standard"],
         text=True,
         errors="replace",
-    )
-    return [line for line in output.splitlines() if line]
+    ).splitlines()
+    staged_added = subprocess.check_output(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=A"],
+        text=True,
+        errors="replace",
+    ).splitlines()
+    return list(dict.fromkeys(line for line in (*untracked, *staged_added) if line))
 
 
 def auto_commit_autofixes() -> bool:
     """Коммитит изменения, внесённые автофиксом, в отслеживаемых файлах."""
     if not has_uncommitted_changes():
         return False
-    untracked = list_untracked_files()
-    if untracked:
-        preview = ", ".join(untracked[:5])
-        if len(untracked) > 5:
-            preview += f" (+ ещё {len(untracked) - 5})"
+    new_files = list_new_files()
+    if new_files:
+        preview = ", ".join(new_files[:5])
+        if len(new_files) > 5:
+            preview += f" (+ ещё {len(new_files) - 5})"
         sys.exit(
-            f"\n⚠️ Обнаружены новые неотслеживаемые файлы ({preview}) — "
+            f"\n⚠️ Обнаружены новые файлы ({preview}) — "
             "автокоммит их не добавляет, чтобы случайно не отправить артефакты или секреты.\n"
-            "Проверь 'git status', добавь нужные файлы вручную и продолжи: "
-            "pitstop run --from push"
+            "Проверь 'git status', добавь и закоммить нужные файлы вручную, "
+            "затем продолжи: pitstop run --from push"
         )
     print("\n💾 Автокоммит автоправок перед push...")
     _run_non_interactive(["git", "add", "-u"])
