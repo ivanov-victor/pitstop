@@ -46,6 +46,7 @@ PROTECTED_BRANCHES = ("main", "master")
 MAX_CONTEXT_CHARS = 100_000
 AGENT_TIMEOUT_SECONDS = 330
 AGY_PRINT_TIMEOUT = "5m"
+AUTO_COMMIT_MESSAGE = "chore(pitstop): apply automated fixes"
 DIFF_EXCLUDES = (
     ":(exclude)*.lock",
     ":(exclude)package-lock.json",
@@ -67,6 +68,21 @@ def run(cmd: list[str] | str) -> None:
         return
     print(f"\n▶ {cmd}")
     subprocess.run(cmd, shell=True, check=True)
+
+
+def _run_non_interactive(cmd: list[str]) -> None:
+    """Выполняет внешнюю команду без интерактивного ввода и git-промптов."""
+    print(f"\n▶ {shlex.join(cmd)}")
+    subprocess.run(
+        cmd,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        env={
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GCM_INTERACTIVE": "never",
+        },
+    )
 
 
 def run_capture(cmd: str) -> tuple[int, str]:
@@ -942,15 +958,74 @@ def ai_review(
         sys.exit("Остановлено пользователем на стадии review.")
 
 
-def push_branch(base_branch: str = "main") -> None:
+def should_auto_commit(
+    *,
+    yes: bool,
+    no_auto_commit: bool,
+    max_fix: int,
+    active_stages: set[str],
+) -> bool:
+    """Определяет, включён ли безопасный автокоммит автоправок перед push."""
+    if not yes or no_auto_commit or max_fix <= 0:
+        return False
+    if "push" not in active_stages:
+        return False
+    return bool(active_stages & {"lint", "test", "review"})
+
+
+def auto_commit_autofixes() -> bool:
+    """Коммитит изменения, внесённые автофиксом, в неинтерактивном режиме."""
+    if not has_uncommitted_changes():
+        return False
+    print("\n💾 Автокоммит автоправок перед push...")
+    _run_non_interactive(["git", "add", "-A"])
+    staged_check = subprocess.run(
+        ["git", "diff", "--cached", "--quiet"],
+        check=False,
+        stdin=subprocess.DEVNULL,
+    )
+    if staged_check.returncode == 0:
+        if has_uncommitted_changes():
+            sys.exit(
+                "\n⚠️ Не удалось подготовить изменения к автокоммиту — "
+                "проверь 'git status' и закоммить вручную."
+            )
+        return False
+    if staged_check.returncode != 1:
+        raise subprocess.CalledProcessError(
+            staged_check.returncode, ["git", "diff", "--cached", "--quiet"]
+        )
+    _run_non_interactive(["git", "commit", "-m", AUTO_COMMIT_MESSAGE])
+    if has_uncommitted_changes():
+        sys.exit(
+            "\n⚠️ После автокоммита остались незакоммиченные изменения "
+            "(возможно, сработал pre-commit hook). "
+            "Проверь 'git status', закоммить их и продолжи: pitstop run --from push"
+        )
+    return True
+
+
+def push_branch(
+    base_branch: str = "main",
+    *,
+    auto_commit: bool = False,
+    non_interactive: bool = False,
+) -> None:
     """Отправляет ветку в origin, требуя фича-ветку и чистое рабочее дерево."""
     ensure_feature_branch(base_branch)
     if has_uncommitted_changes():
-        sys.exit(
-            "\n⚠️ Есть незакоммиченные правки (возможно, после автофикса). "
-            "Проверь 'git diff', закоммить их и продолжи: pitstop run --from push"
-        )
-    run(["git", "push", "--force-with-lease", "-u", "origin", "HEAD"])
+        if auto_commit:
+            auto_commit_autofixes()
+        else:
+            sys.exit(
+                "\n⚠️ Есть незакоммиченные правки (возможно, после автофикса). "
+                "Проверь 'git diff', закоммить их и продолжи: pitstop run --from push"
+            )
+    push_cmd = ["git", "push", "--force-with-lease", "-u", "origin", "HEAD"]
+    if non_interactive:
+        _run_non_interactive(push_cmd)
+    else:
+        run(push_cmd)
 
 
 def run_gh_pr_create(
@@ -1176,6 +1251,7 @@ def build_stages(
     yes: bool = False,
     pr_draft: bool = False,
     max_review_rounds: int | None = None,
+    auto_commit: bool = False,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     active_agents = _normalize_agents(agent)
@@ -1218,7 +1294,12 @@ def build_stages(
                 max_review_rounds=max_review_rounds,
             ),
         ),
-        ("push", lambda: push_branch(base_branch)),
+        (
+            "push",
+            lambda: push_branch(
+                base_branch, auto_commit=auto_commit, non_interactive=yes
+            ),
+        ),
         (
             "pr",
             lambda: create_pr(
@@ -1333,6 +1414,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="STAGE",
         help="Пропустить стадию (можно повторять флаг или указывать через запятую)",
+    )
+    run_parser.add_argument(
+        "--no-auto-commit",
+        action="store_true",
+        help="Отключить автокоммит автоправок перед push в режиме -y",
     )
     init_parser = subparsers.add_parser(
         "init",
@@ -1594,6 +1680,19 @@ def main() -> None:
         user_agents,
         max_review_rounds=max_review_rounds,
     )
+    auto_commit = should_auto_commit(
+        yes=args.yes,
+        no_auto_commit=args.no_auto_commit,
+        max_fix=max_fix,
+        active_stages=active_stages,
+    )
+    if auto_commit and has_uncommitted_changes():
+        sys.exit(
+            "\n⚠️ Рабочее дерево содержит незакоммиченные изменения до запуска pitstop.\n"
+            "В режиме -y с автокоммитом дерево должно быть чистым перед стартом, "
+            "чтобы не закоммитить лишние файлы.\n"
+            "Закоммить или спрячь правки ('git stash'), либо передай --no-auto-commit."
+        )
 
     started = False
     for name, fn in build_stages(
@@ -1609,6 +1708,7 @@ def main() -> None:
         yes=args.yes,
         pr_draft=pr_draft,
         max_review_rounds=max_review_rounds,
+        auto_commit=auto_commit,
     ):
         if name == args.start_from:
             started = True

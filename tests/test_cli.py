@@ -955,7 +955,9 @@ def test_main_from_push_runs_without_agent_in_path(monkeypatch):
     monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
     monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/demo")
     monkeypatch.setattr(cli.shutil, "which", lambda name: None)
-    monkeypatch.setattr(cli, "push_branch", lambda base_branch: pushed.append(base_branch))
+    monkeypatch.setattr(
+        cli, "push_branch", lambda base_branch, **kwargs: pushed.append(base_branch)
+    )
     monkeypatch.setattr(
         cli,
         "create_pr",
@@ -2569,3 +2571,185 @@ def test_main_passes_resolved_max_review_rounds_and_skips_config_when_zero(
     )
     cli.main()
     assert seen == [0]
+
+
+@pytest.mark.parametrize(
+    ("yes", "no_auto_commit", "max_fix", "active_stages", "expected"),
+    [
+        (True, False, 2, {"rebase", "lint", "test", "review", "push", "pr"}, True),
+        (True, False, 2, {"lint", "test", "review", "push", "pr"}, True),
+        (True, False, 2, {"push", "pr"}, False),
+        (True, False, 0, {"lint", "test", "push", "pr"}, False),
+        (True, False, 2, {"lint", "test", "review"}, False),
+        (True, False, 2, {"lint", "test", "pr"}, False),
+        (True, True, 2, {"lint", "test", "push", "pr"}, False),
+        (False, False, 2, {"lint", "test", "push", "pr"}, False),
+        (True, False, 2, {"rebase", "push", "pr"}, False),
+    ],
+)
+def test_should_auto_commit_matrix(
+    yes, no_auto_commit, max_fix, active_stages, expected
+):
+    assert (
+        cli.should_auto_commit(
+            yes=yes,
+            no_auto_commit=no_auto_commit,
+            max_fix=max_fix,
+            active_stages=active_stages,
+        )
+        is expected
+    )
+
+
+def test_build_parser_no_auto_commit_flag():
+    parser = cli.build_parser()
+    assert parser.parse_args(["run"]).no_auto_commit is False
+    assert parser.parse_args(["run", "--no-auto-commit"]).no_auto_commit is True
+
+
+def test_auto_commit_autofixes_real_git_repo(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], check=True)
+    (tmp_path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "app.py"], check=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, capture_output=True)
+
+    # Clean tree -> no-op
+    assert cli.auto_commit_autofixes() is False
+
+    # Dirty tracked + untracked + ignored secret
+    (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (tmp_path / "helper.py").write_text("y = 3\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    assert cli.auto_commit_autofixes() is True
+    assert not cli.has_uncommitted_changes()
+    subject = subprocess.check_output(
+        ["git", "log", "-1", "--format=%s"], text=True
+    ).strip()
+    assert subject == cli.AUTO_COMMIT_MESSAGE
+    committed_files = subprocess.check_output(
+        ["git", "show", "--name-only", "--format="], text=True
+    ).splitlines()
+    assert set(committed_files) == {"app.py", "helper.py"}
+    assert ".env" not in committed_files
+
+
+def test_auto_commit_autofixes_exits_when_unstaged_or_dirty_after_commit(monkeypatch):
+    dirty_states = iter([True, True])
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: next(dirty_states))
+    monkeypatch.setattr(cli, "_run_non_interactive", lambda cmd: None)
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda cmd, **kwargs: SimpleNamespace(returncode=0),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.auto_commit_autofixes()
+    assert "Не удалось подготовить изменения" in str(exc_info.value)
+
+    dirty_states = iter([True, True])
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda cmd, **kwargs: SimpleNamespace(returncode=1),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.auto_commit_autofixes()
+    assert "После автокоммита остались незакоммиченные изменения" in str(
+        exc_info.value
+    )
+
+
+def test_push_branch_auto_commit_and_non_interactive(monkeypatch):
+    events = []
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/auto")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: True)
+    monkeypatch.setattr(
+        cli, "auto_commit_autofixes", lambda: events.append("auto_commit") or True
+    )
+    monkeypatch.setattr(
+        cli,
+        "_run_non_interactive",
+        lambda cmd: events.append(("non_interactive", cmd)),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run",
+        lambda cmd: pytest.fail("run() must not be called when non_interactive=True"),
+    )
+
+    cli.push_branch("main", auto_commit=True, non_interactive=True)
+    assert events == [
+        "auto_commit",
+        ("non_interactive", ["git", "push", "--force-with-lease", "-u", "origin", "HEAD"]),
+    ]
+
+    # Verify _run_non_interactive sets DEVNULL and non-prompt git env vars
+    monkeypatch.undo()
+    recorded = []
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda cmd, **kwargs: recorded.append((cmd, kwargs))
+        or SimpleNamespace(returncode=0),
+    )
+    cli._run_non_interactive(["git", "push"])
+    assert recorded[0][1]["stdin"] is subprocess.DEVNULL
+    assert recorded[0][1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert recorded[0][1]["env"]["GCM_INTERACTIVE"] == "never"
+
+
+def test_main_auto_commit_fails_fast_on_dirty_tree_before_stages(
+    monkeypatch, tmp_path: Path
+):
+    (tmp_path / cli.CONFIG_FILENAME).write_text(
+        '[commands]\nlint = "ruff check ."\n\n[pipeline]\nskip = ["test", "review"]\n',
+        encoding="utf-8",
+    )
+    events = []
+    monkeypatch.setattr(cli, "get_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.os, "chdir", lambda path: None)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/auto")
+    monkeypatch.setattr(cli, "resolve_agent_chain", lambda *args, **kwargs: ("agy",))
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: events.append(("lint", cmd)) or (0, "ok"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "push_branch",
+        lambda base_branch, **kwargs: events.append(
+            ("push", kwargs.get("auto_commit"), kwargs.get("non_interactive"))
+        ),
+    )
+    monkeypatch.setattr(cli, "create_pr", lambda *args, **kwargs: events.append("pr"))
+
+    # Dirty start with -y fails before lint runs
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: True)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "-y", "--from", "lint"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "дерево должно быть чистым" in str(exc_info.value)
+    assert events == []
+
+    # --no-auto-commit bypasses clean-start guard and runs lint with auto_commit=False
+    monkeypatch.setattr(
+        sys, "argv", ["pitstop", "run", "-y", "--from", "lint", "--no-auto-commit"]
+    )
+    cli.main()
+    assert events == [("lint", "ruff check ."), ("push", False, True), "pr"]
+
+    # Clean start with -y runs lint and passes auto_commit=True, non_interactive=True
+    events.clear()
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "run", "-y", "--from", "lint"])
+    cli.main()
+    assert events == [("lint", "ruff check ."), ("push", True, True), "pr"]
