@@ -457,6 +457,8 @@ def test_load_config_review_context_valid_and_dedup(tmp_path: Path):
         '[review]\ncontext = ["/abs/path.md"]\n',
         '[review]\ncontext = ["~/notes.md"]\n',
         '[review]\ncontext = ["../escape.md"]\n',
+        '[review]\ncontext = [".git/config"]\n',
+        '[review]\ncontext = ["sub/.git/HEAD"]\n',
     ],
 )
 def test_load_config_rejects_invalid_review_section(tmp_path: Path, content: str):

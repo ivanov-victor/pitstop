@@ -3184,3 +3184,59 @@ def test_main_loads_review_context_from_caller_cwd_and_fails_fast(
         cli.main()
     assert "Не удалось открыть файл контекста" in str(exc_info.value)
     assert stage_ran == []
+
+
+def test_ai_review_warns_and_records_truncation_in_report(monkeypatch, capsys):
+    big_diff = "D" * 124_500
+    big_ctx = cli.ReviewContextFile(label="docs/big.md", content="C" * 41_180)
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": big_diff)
+    monkeypatch.setattr(cli, "get_review_commits", lambda base_branch="main": "")
+    monkeypatch.setattr(cli, "run_agent", lambda prompt, **kwargs: "Looks fine")
+
+    report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        report=report,
+        yes=True,
+        context_files=(big_ctx,),
+    )
+    out = capsys.readouterr().out
+    assert "⚠️ Для AI-ревью часть данных обрезана:" in out
+    assert "context (25 000 из 41 196 симв.)" in out
+    assert "diff (100 000 из 124 500 симв.)" in out
+    rec = report.get("review")
+    assert rec is not None
+    assert (
+        rec.summary
+        == "AI review ran (-y, findings not triaged; truncated: context 25k/41k, diff 100k/124k)"
+    )
+
+    # Interactive approval also records compact k truncation ratios
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    approved_report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        report=approved_report,
+        yes=False,
+        context_files=(big_ctx,),
+    )
+    approved_rec = approved_report.get("review")
+    assert approved_rec is not None
+    assert approved_rec.summary == "AI review approved (truncated: context 25k/41k, diff 100k/124k)"
+
+    # Within limits: no warning and original summary string
+    capsys.readouterr()
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "+x = 1\n")
+    clean_report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        report=clean_report,
+        yes=True,
+    )
+    assert "обрезана" not in capsys.readouterr().out
+    clean_rec = clean_report.get("review")
+    assert clean_rec is not None
+    assert clean_rec.summary == "AI review ran (-y, findings not triaged)"

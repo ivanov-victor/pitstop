@@ -43,7 +43,7 @@ from pitstop.review import (
     ReviewContextFile,
     ReviewInput,
     build_review_fix_prompt,
-    build_review_prompt,
+    build_review_prompt_with_meta,
     get_review_commits,
     load_review_context_files,
 )
@@ -831,6 +831,15 @@ def _prompt_review_action(prompt_text: str) -> str:
         sys.exit("\nОстановлено пользователем на стадии review.")
 
 
+def _format_truncation_ratio(shown: int, total: int) -> str:
+    """Коротко форматирует долю показанных символов для таблицы PR (например, 100k/125k)."""
+    if shown < 1000:
+        return f"{shown}/{total}"
+    shown_k = shown // 1000
+    total_k = max(shown_k + 1, round(total / 1000))
+    return f"{shown_k}k/{total_k}k"
+
+
 def ai_review(
     max_fix_attempts: int = 2,
     base_branch: str = "main",
@@ -873,7 +882,7 @@ def ai_review(
             return
 
         commits = get_review_commits(base_branch)
-        prompt = build_review_prompt(
+        built = build_review_prompt_with_meta(
             ReviewInput(
                 diff=diff,
                 commits=commits,
@@ -892,10 +901,21 @@ def ai_review(
             context_summary_parts.append(f"коммиты ветки ({commit_count})")
         if context_summary_parts:
             print(f"📎 Контекст ревью: {', '.join(context_summary_parts)}")
+        if built.truncated:
+            details = ", ".join(
+                f"{sec.name} ({f'{sec.shown:,}'.replace(',', ' ')} "
+                f"из {f'{sec.total:,}'.replace(',', ' ')} симв.)"
+                for sec in built.truncated
+            )
+            print(f"⚠️ Для AI-ревью часть данных обрезана: {details}.")
+        trunc_compact = ", ".join(
+            f"{sec.name} {_format_truncation_ratio(sec.shown, sec.total)}"
+            for sec in built.truncated
+        )
 
         print(f"\n🤖 Запускаю AI-ревью через {review_agents[0]}...")
         _, review = run_agent_with_fallback(
-            prompt,
+            built.prompt,
             agents=review_agents,
             capture=True,
             require_non_empty=True,
@@ -905,12 +925,17 @@ def ai_review(
         if yes:
             print("\nℹ️ Режим -y: интерактивное подтверждение review пропущено.")
             if report is not None:
+                summary = (
+                    f"AI review ran (-y, findings not triaged; truncated: {trunc_compact})"
+                    if trunc_compact
+                    else "AI review ran (-y, findings not triaged)"
+                )
                 report.record(
                     StageRecord(
                         name="review",
                         status="needs_review",
                         fix_attempts=fix_rounds,
-                        summary="AI review ran (-y, findings not triaged)",
+                        summary=summary,
                     )
                 )
             return
@@ -939,12 +964,17 @@ def ai_review(
 
         if answer == "y":
             if report is not None:
+                summary = (
+                    f"AI review approved (truncated: {trunc_compact})"
+                    if trunc_compact
+                    else "AI review approved"
+                )
                 report.record(
                     StageRecord(
                         name="review",
                         status="passed",
                         fix_attempts=fix_rounds,
-                        summary="AI review approved",
+                        summary=summary,
                     )
                 )
             return
@@ -975,12 +1005,17 @@ def ai_review(
                 )
                 if follow_up == "y":
                     if report is not None:
+                        summary = (
+                            f"AI review approved (truncated: {trunc_compact})"
+                            if trunc_compact
+                            else "AI review approved"
+                        )
                         report.record(
                             StageRecord(
                                 name="review",
                                 status="passed",
                                 fix_attempts=fix_rounds,
-                                summary="AI review approved",
+                                summary=summary,
                             )
                         )
                     return

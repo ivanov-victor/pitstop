@@ -265,6 +265,11 @@ def _parse_review_section(raw: object, source_name: str) -> ReviewConfig:
                 f"Недопустимый путь '{item}' в review.context ({source_name}): "
                 "разрешены только относительные пути внутри репозитория без '~' и '..'."
             )
+        if ".git" in rel.parts:
+            raise ConfigError(
+                f"Недопустимый путь '{item}' в review.context ({source_name}): "
+                "доступ к директории .git запрещён."
+            )
         paths.append(cleaned)
     return ReviewConfig(context=tuple(dict.fromkeys(paths)))
 
