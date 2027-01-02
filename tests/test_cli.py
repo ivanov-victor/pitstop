@@ -2620,9 +2620,8 @@ def test_auto_commit_autofixes_real_git_repo(tmp_path: Path, monkeypatch):
     # Clean tree -> no-op
     assert cli.auto_commit_autofixes() is False
 
-    # Dirty tracked + untracked + ignored secret
+    # Dirty tracked + ignored secret -> commits only tracked file
     (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
-    (tmp_path / "helper.py").write_text("y = 3\n", encoding="utf-8")
     (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
 
     assert cli.auto_commit_autofixes() is True
@@ -2634,13 +2633,25 @@ def test_auto_commit_autofixes_real_git_repo(tmp_path: Path, monkeypatch):
     committed_files = subprocess.check_output(
         ["git", "show", "--name-only", "--format="], text=True
     ).splitlines()
-    assert set(committed_files) == {"app.py", "helper.py"}
+    assert set(committed_files) == {"app.py"}
     assert ".env" not in committed_files
+
+    # Non-ignored untracked file -> fails closed without committing or staging
+    (tmp_path / "helper.py").write_text("y = 3\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.auto_commit_autofixes()
+    assert "неотслеживаемые файлы" in str(exc_info.value)
+    assert "helper.py" in str(exc_info.value)
+    status_out = subprocess.check_output(
+        ["git", "status", "--porcelain"], text=True
+    )
+    assert "?? helper.py" in status_out
 
 
 def test_auto_commit_autofixes_exits_when_unstaged_or_dirty_after_commit(monkeypatch):
     dirty_states = iter([True, True])
     monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: next(dirty_states))
+    monkeypatch.setattr(cli, "list_untracked_files", list)
     monkeypatch.setattr(cli, "_run_non_interactive", lambda cmd: None)
     monkeypatch.setattr(
         cli.subprocess,
@@ -2689,8 +2700,9 @@ def test_push_branch_auto_commit_and_non_interactive(monkeypatch):
         ("non_interactive", ["git", "push", "--force-with-lease", "-u", "origin", "HEAD"]),
     ]
 
-    # Verify _run_non_interactive sets DEVNULL and non-prompt git env vars
+    # Verify _run_non_interactive sets DEVNULL, non-prompt git/ssh env vars, and timeout
     monkeypatch.undo()
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
     recorded = []
     monkeypatch.setattr(
         cli.subprocess,
@@ -2700,8 +2712,24 @@ def test_push_branch_auto_commit_and_non_interactive(monkeypatch):
     )
     cli._run_non_interactive(["git", "push"])
     assert recorded[0][1]["stdin"] is subprocess.DEVNULL
+    assert recorded[0][1]["timeout"] == cli.GIT_NON_INTERACTIVE_TIMEOUT_SECONDS
     assert recorded[0][1]["env"]["GIT_TERMINAL_PROMPT"] == "0"
     assert recorded[0][1]["env"]["GCM_INTERACTIVE"] == "never"
+    assert recorded[0][1]["env"]["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+
+    # Respects existing custom GIT_SSH_COMMAND
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i /custom/key")
+    cli._run_non_interactive(["git", "push"])
+    assert recorded[1][1]["env"]["GIT_SSH_COMMAND"] == "ssh -i /custom/key"
+
+    # Timeout exits cleanly
+    def raise_timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(cli.subprocess, "run", raise_timeout)
+    with pytest.raises(SystemExit) as exc_info:
+        cli._run_non_interactive(["git", "push"], timeout=10)
+    assert "не завершилась за 10 сек" in str(exc_info.value)
 
 
 def test_main_auto_commit_fails_fast_on_dirty_tree_before_stages(
@@ -2747,9 +2775,28 @@ def test_main_auto_commit_fails_fast_on_dirty_tree_before_stages(
     cli.main()
     assert events == [("lint", "ruff check ."), ("push", False, True), "pr"]
 
-    # Clean start with -y runs lint and passes auto_commit=True, non_interactive=True
+    # Clean start with -y and NO autofix edits -> push gets auto_commit=False
     events.clear()
     monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: "same-fp")
     monkeypatch.setattr(sys, "argv", ["pitstop", "run", "-y", "--from", "lint"])
+    cli.main()
+    assert events == [("lint", "ruff check ."), ("push", False, True), "pr"]
+
+    # Clean start with -y and lint fingerprint change (e.g. ruff --fix) -> auto_commit=True
+    events.clear()
+    fps = iter(["fp-before", "fp-after"])
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: next(fps))
+    cli.main()
+    assert events == [("lint", "ruff check ."), ("push", True, True), "pr"]
+
+    # Clean start with -y and fix_attempts > 0 -> auto_commit=True
+    events.clear()
+    monkeypatch.setattr(cli, "_get_worktree_fingerprint", lambda: "same-fp")
+    monkeypatch.setattr(
+        cli,
+        "run_with_fix",
+        lambda cmd, max_attempts, agent: events.append(("lint", cmd)) or (1, "fixed"),
+    )
     cli.main()
     assert events == [("lint", "ruff check ."), ("push", True, True), "pr"]

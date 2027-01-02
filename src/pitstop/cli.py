@@ -46,6 +46,7 @@ PROTECTED_BRANCHES = ("main", "master")
 MAX_CONTEXT_CHARS = 100_000
 AGENT_TIMEOUT_SECONDS = 330
 AGY_PRINT_TIMEOUT = "5m"
+GIT_NON_INTERACTIVE_TIMEOUT_SECONDS = 120
 AUTO_COMMIT_MESSAGE = "chore(pitstop): apply automated fixes"
 DIFF_EXCLUDES = (
     ":(exclude)*.lock",
@@ -70,19 +71,30 @@ def run(cmd: list[str] | str) -> None:
     subprocess.run(cmd, shell=True, check=True)
 
 
-def _run_non_interactive(cmd: list[str]) -> None:
+def _run_non_interactive(
+    cmd: list[str], *, timeout: int = GIT_NON_INTERACTIVE_TIMEOUT_SECONDS
+) -> None:
     """Выполняет внешнюю команду без интерактивного ввода и git-промптов."""
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+    }
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     print(f"\n▶ {shlex.join(cmd)}")
-    subprocess.run(
-        cmd,
-        check=True,
-        stdin=subprocess.DEVNULL,
-        env={
-            **os.environ,
-            "GIT_TERMINAL_PROMPT": "0",
-            "GCM_INTERACTIVE": "never",
-        },
-    )
+    try:
+        subprocess.run(
+            cmd,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(
+            f"\n❌ Команда '{shlex.join(cmd)}' не завершилась за {timeout} сек "
+            "(возможно, ожидает интерактивный ввод SSH/GPG или зависла сеть)."
+        )
 
 
 def run_capture(cmd: str) -> tuple[int, str]:
@@ -973,12 +985,33 @@ def should_auto_commit(
     return bool(active_stages & {"lint", "test", "review"})
 
 
+def list_untracked_files() -> list[str]:
+    """Возвращает список неотслеживаемых (неигнорируемых) файлов в рабочем дереве."""
+    output = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        text=True,
+        errors="replace",
+    )
+    return [line for line in output.splitlines() if line]
+
+
 def auto_commit_autofixes() -> bool:
-    """Коммитит изменения, внесённые автофиксом, в неинтерактивном режиме."""
+    """Коммитит изменения, внесённые автофиксом, в отслеживаемых файлах."""
     if not has_uncommitted_changes():
         return False
+    untracked = list_untracked_files()
+    if untracked:
+        preview = ", ".join(untracked[:5])
+        if len(untracked) > 5:
+            preview += f" (+ ещё {len(untracked) - 5})"
+        sys.exit(
+            f"\n⚠️ Обнаружены новые неотслеживаемые файлы ({preview}) — "
+            "автокоммит их не добавляет, чтобы случайно не отправить артефакты или секреты.\n"
+            "Проверь 'git status', добавь нужные файлы вручную и продолжи: "
+            "pitstop run --from push"
+        )
     print("\n💾 Автокоммит автоправок перед push...")
-    _run_non_interactive(["git", "add", "-A"])
+    _run_non_interactive(["git", "add", "-u"])
     staged_check = subprocess.run(
         ["git", "diff", "--cached", "--quiet"],
         check=False,
@@ -1251,7 +1284,7 @@ def build_stages(
     yes: bool = False,
     pr_draft: bool = False,
     max_review_rounds: int | None = None,
-    auto_commit: bool = False,
+    auto_commit: bool | Callable[[], bool] = False,
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     active_agents = _normalize_agents(agent)
@@ -1297,7 +1330,9 @@ def build_stages(
         (
             "push",
             lambda: push_branch(
-                base_branch, auto_commit=auto_commit, non_interactive=yes
+                base_branch,
+                auto_commit=bool(auto_commit()) if callable(auto_commit) else auto_commit,
+                non_interactive=yes,
             ),
         ),
         (
@@ -1680,18 +1715,26 @@ def main() -> None:
         user_agents,
         max_review_rounds=max_review_rounds,
     )
-    auto_commit = should_auto_commit(
+    auto_commit_enabled = should_auto_commit(
         yes=args.yes,
         no_auto_commit=args.no_auto_commit,
         max_fix=max_fix,
         active_stages=active_stages,
     )
-    if auto_commit and has_uncommitted_changes():
+    if auto_commit_enabled and has_uncommitted_changes():
         sys.exit(
             "\n⚠️ Рабочее дерево содержит незакоммиченные изменения до запуска pitstop.\n"
             "В режиме -y с автокоммитом дерево должно быть чистым перед стартом, "
             "чтобы не закоммитить лишние файлы.\n"
             "Закоммить или спрячь правки ('git stash'), либо передай --no-auto-commit."
+        )
+
+    lint_autofix_changed = False
+
+    def _can_auto_commit() -> bool:
+        return auto_commit_enabled and (
+            lint_autofix_changed
+            or any(stage.fix_attempts > 0 for stage in report.stages)
         )
 
     started = False
@@ -1708,7 +1751,7 @@ def main() -> None:
         yes=args.yes,
         pr_draft=pr_draft,
         max_review_rounds=max_review_rounds,
-        auto_commit=auto_commit,
+        auto_commit=_can_auto_commit,
     ):
         if name == args.start_from:
             started = True
@@ -1754,6 +1797,11 @@ def main() -> None:
             print(f"\n⏭ Пропуск стадии {name} (--local)")
             continue
         print(f"\n=== Стадия: {name} ===")
+        fp_before = (
+            _get_worktree_fingerprint()
+            if name == "lint" and auto_commit_enabled
+            else None
+        )
         try:
             fn()
         except subprocess.CalledProcessError as err:
@@ -1761,6 +1809,10 @@ def main() -> None:
                 f"\n❌ Стадия '{name}' упала (код {err.returncode}). "
                 f"Продолжить после правки: pitstop run --from {name}"
             )
+        if name == "lint" and auto_commit_enabled:
+            fp_after = _get_worktree_fingerprint()
+            if fp_before is not None and fp_after is not None and fp_after != fp_before:
+                lint_autofix_changed = True
 
     if any(stage.status == "needs_review" for stage in report.stages):
         print("\n⚠️ Пайплайн завершён, но AI-ревью требует ручной проверки замечаний.")
