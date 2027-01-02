@@ -2975,3 +2975,61 @@ def test_sync_installed_skill_auto_update_and_conflicts(
 
     monkeypatch.setattr(cli, "get_bundled_skill_text", raise_oserror)
     assert cli.sync_installed_skill(dest) == "error"
+
+
+def test_skill_safety_meta_symlink_missing_meta_bytes_and_atomic_write(
+    monkeypatch, tmp_path: Path
+):
+    dest = tmp_path / "agents" / "pitstop" / "SKILL.md"
+    meta_path = cli.get_skill_meta_path(dest)
+    bundled_text = "---\nname: pitstop\n---\nline1\nline2\n"
+    monkeypatch.setattr(cli, "get_bundled_skill_text", lambda: bundled_text)
+
+    # 1. Exact LF byte fidelity
+    cli.install_skill(dest)
+    assert dest.read_bytes() == bundled_text.encode("utf-8")
+
+    # 2. Missing/corrupted meta refuses auto-update on manually modified file
+    meta_path.write_text("{broken json", encoding="utf-8")
+    dest.write_text("user edit\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Метаданные скилла отсутствуют или повреждены"):
+        cli.set_skill_auto_update(True, dest)
+    assert dest.read_text(encoding="utf-8") == "user edit\n"
+
+    # Missing meta succeeds when file matches bundled bytes
+    meta_path.unlink()
+    dest.write_bytes(bundled_text.encode("utf-8"))
+    cli.set_skill_auto_update(True, dest)
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["auto_update"] is True
+
+    # 3. Symlink at meta path is refused without --force and never touches target
+    external_meta = tmp_path / "external.json"
+    external_meta.write_text("KEEP ME\n", encoding="utf-8")
+    meta_path.unlink()
+    meta_path.symlink_to(external_meta)
+
+    with pytest.raises(ValueError, match="симлинк"):
+        cli.install_skill(dest, force=False)
+    assert external_meta.read_text(encoding="utf-8") == "KEEP ME\n"
+
+    with pytest.raises(ValueError, match="симлинк"):
+        cli.set_skill_auto_update(False, dest)
+    assert external_meta.read_text(encoding="utf-8") == "KEEP ME\n"
+
+    # --force replaces symlink with real file, leaving target intact
+    cli.install_skill(dest, force=True)
+    assert not meta_path.is_symlink()
+    assert external_meta.read_text(encoding="utf-8") == "KEEP ME\n"
+
+    # 4. Atomic write rollback preserves existing file and cleans up temp file
+    dest.write_bytes(b"ORIGINAL\n")
+
+    def fail_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        cli._atomic_write_bytes(dest, b"PARTIAL")
+    assert dest.read_bytes() == b"ORIGINAL\n"
+    leftovers = [p.name for p in dest.parent.iterdir() if ".tmp-" in p.name]
+    assert leftovers == []

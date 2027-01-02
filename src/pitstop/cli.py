@@ -1390,14 +1390,39 @@ def _read_skill_meta(meta_path: Path) -> dict[str, object] | None:
     return data if isinstance(data, dict) else None
 
 
-def _write_skill_meta(meta_path: Path, *, sha256: str, auto_update: bool) -> None:
-    """Сохраняет JSON-метаданные установленного скилла."""
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(
+def _atomic_write_bytes(
+    path: Path, data: bytes, *, replace_symlink: bool = False
+) -> None:
+    """Атомарно записывает байты в файл (без CRLF-преобразования и обхода симлинков)."""
+    if not path.is_symlink() and path.is_dir():
+        raise ValueError(
+            f"Не удалось перезаписать {path}: по этому пути находится директория."
+        )
+    if path.is_symlink() and not replace_symlink:
+        raise ValueError(
+            f"Не удалось записать {path}: по этому пути находится симлинк."
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp-")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_skill_meta(
+    meta_path: Path, *, sha256: str, auto_update: bool, replace_symlink: bool = False
+) -> None:
+    """Атомарно сохраняет JSON-метаданные установленного скилла."""
+    payload = (
         json.dumps({"sha256": sha256, "auto_update": auto_update}, ensure_ascii=False)
-        + "\n",
-        encoding="utf-8",
-    )
+        + "\n"
+    ).encode("utf-8")
+    _atomic_write_bytes(meta_path, payload, replace_symlink=replace_symlink)
 
 
 def get_bundled_skill_text() -> str:
@@ -1411,8 +1436,8 @@ def install_skill(
     """Устанавливает встроенный SKILL.md и включает автообновление; возвращает (путь, обновлён)."""
     dest = target_path or get_skill_install_path()
     meta_path = get_skill_meta_path(dest)
-    content = get_bundled_skill_text()
-    bundled_hash = _sha256_bytes(content.encode("utf-8"))
+    bundled_bytes = get_bundled_skill_text().encode("utf-8")
+    bundled_hash = _sha256_bytes(bundled_bytes)
 
     if not dest.is_symlink() and dest.is_dir():
         raise ValueError(
@@ -1424,7 +1449,12 @@ def install_skill(
         except OSError:
             existing_hash = None
         if existing_hash == bundled_hash:
-            _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+            _write_skill_meta(
+                meta_path,
+                sha256=bundled_hash,
+                auto_update=True,
+                replace_symlink=force,
+            )
             return dest, False
         meta = _read_skill_meta(meta_path)
         is_unmodified_previous = (
@@ -1442,11 +1472,13 @@ def install_skill(
             f"Файл скилла уже существует и отличается от встроенной версии ({dest}). "
             "Используй 'pitstop skill install --force' для перезаписи."
         )
-    if dest.is_symlink():
-        dest.unlink()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(content, encoding="utf-8")
-    _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+    _atomic_write_bytes(dest, bundled_bytes, replace_symlink=force)
+    _write_skill_meta(
+        meta_path,
+        sha256=bundled_hash,
+        auto_update=True,
+        replace_symlink=force,
+    )
     return dest, True
 
 
@@ -1459,12 +1491,18 @@ def set_skill_auto_update(enabled: bool, target_path: Path | None = None) -> Pat
             "Скилл pitstop не установлен. Сначала выполни 'pitstop skill install'."
         )
     meta = _read_skill_meta(meta_path)
-    sha = (
-        meta["sha256"]
-        if meta is not None and isinstance(meta.get("sha256"), str)
-        else _sha256_bytes(dest.read_bytes())
-    )
-    _write_skill_meta(meta_path, sha256=sha, auto_update=enabled)
+    if meta is not None and isinstance(meta.get("sha256"), str):
+        sha = meta["sha256"]
+    else:
+        current_hash = _sha256_bytes(dest.read_bytes())
+        bundled_hash = _sha256_bytes(get_bundled_skill_text().encode("utf-8"))
+        if current_hash != bundled_hash:
+            raise ValueError(
+                f"Метаданные скилла отсутствуют или повреждены, а {dest} отличается от встроенной версии. "
+                "Выполни 'pitstop skill install --force'."
+            )
+        sha = bundled_hash
+    _write_skill_meta(meta_path, sha256=sha, auto_update=enabled, replace_symlink=False)
     return dest
 
 
@@ -1479,8 +1517,8 @@ def sync_installed_skill(target_path: Path | None = None) -> str:
         if meta is None or not bool(meta.get("auto_update", False)):
             return "disabled"
 
-        bundled = get_bundled_skill_text()
-        bundled_hash = _sha256_bytes(bundled.encode("utf-8"))
+        bundled_bytes = get_bundled_skill_text().encode("utf-8")
+        bundled_hash = _sha256_bytes(bundled_bytes)
         if dest.is_symlink() or not dest.is_file():
             print(
                 f"⚠️ Автообновление скилла пропущено: {dest} изменён или заменён. "
@@ -1492,11 +1530,15 @@ def sync_installed_skill(target_path: Path | None = None) -> str:
         current_hash = _sha256_bytes(dest.read_bytes())
         if current_hash == bundled_hash:
             if meta.get("sha256") != bundled_hash:
-                _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+                _write_skill_meta(
+                    meta_path, sha256=bundled_hash, auto_update=True, replace_symlink=False
+                )
             return "up_to_date"
         if current_hash == meta.get("sha256"):
-            dest.write_text(bundled, encoding="utf-8")
-            _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+            _atomic_write_bytes(dest, bundled_bytes, replace_symlink=False)
+            _write_skill_meta(
+                meta_path, sha256=bundled_hash, auto_update=True, replace_symlink=False
+            )
             print(f"ℹ️ Скилл pitstop обновлён: {dest}", file=sys.stderr)
             return "updated"
 
@@ -1506,7 +1548,7 @@ def sync_installed_skill(target_path: Path | None = None) -> str:
             file=sys.stderr,
         )
         return "skipped"
-    except OSError:
+    except (OSError, ValueError):
         return "error"
 
 
