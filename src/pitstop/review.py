@@ -88,8 +88,10 @@ def get_review_commits(base_branch: str = "main") -> str:
         return ""
 
 
-def _is_git_ignored(resolved: Path, root: Path) -> bool:
-    """Проверяет через git check-ignore, попадает ли путь внутри репо под .gitignore."""
+def _ensure_not_git_ignored(raw: str, resolved: Path, root: Path) -> None:
+    """Проверяет через git check-ignore, что файл из конфига не игнорируется (.gitignore)."""
+    if not (root / ".git").exists():
+        return
     rel_posix = resolved.relative_to(root).as_posix()
     try:
         res = subprocess.run(
@@ -100,9 +102,23 @@ def _is_git_ignored(resolved: Path, root: Path) -> bool:
             stderr=subprocess.DEVNULL,
             check=False,
         )
-    except OSError:
-        return False
-    return res.returncode == 0
+    except OSError as err:
+        raise ReviewContextError(
+            f"Не удалось проверить '{raw}' по .gitignore ({err}). "
+            "Чтобы передать файл осознанно на один запуск, используй флаг --context."
+        ) from err
+    if res.returncode == 0:
+        raise ReviewContextError(
+            f"Файл контекста '{raw}' в [review] context игнорируется Git (.gitignore). "
+            "Чтобы передать его осознанно на один запуск, используй флаг --context."
+        )
+    if res.returncode == 1:
+        return
+    raise ReviewContextError(
+        f"Не удалось проверить '{raw}' по .gitignore "
+        f"(git check-ignore завершился с кодом {res.returncode}). "
+        "Чтобы передать файл осознанно на один запуск, используй флаг --context."
+    )
 
 
 def _resolve_config_context_path(raw: str, root: Path) -> tuple[str, Path]:
@@ -130,11 +146,7 @@ def _resolve_config_context_path(raw: str, root: Path) -> tuple[str, Path]:
         raise ReviewContextError(
             f"Путь контекста '{raw}' в [review] context указывает внутрь директории .git."
         )
-    if _is_git_ignored(resolved, root):
-        raise ReviewContextError(
-            f"Файл контекста '{raw}' в [review] context игнорируется Git (.gitignore). "
-            "Чтобы передать его осознанно на один запуск, используй флаг --context."
-        )
+    _ensure_not_git_ignored(raw, resolved, root)
     return cleaned, resolved
 
 
@@ -257,7 +269,7 @@ def build_review_prompt_with_meta(review_input: ReviewInput) -> BuiltReviewPromp
     data_sections: list[str] = []
     active_tags: list[str] = []
 
-    context_tag: str | None = None
+    truncated_context = ""
     context_text = _format_context_block(review_input)
     if context_text:
         if len(context_text) > MAX_REVIEW_CONTEXT_CHARS:
@@ -271,11 +283,8 @@ def build_review_prompt_with_meta(review_input: ReviewInput) -> BuiltReviewPromp
         truncated_context = truncate_review_section(
             context_text, MAX_REVIEW_CONTEXT_CHARS
         )
-        context_tag = _choose_section_tag("context", truncated_context)
-        data_sections.append(f"<{context_tag}>\n{truncated_context}\n</{context_tag}>")
-        active_tags.append(context_tag)
 
-    commits_tag: str | None = None
+    truncated_commits = ""
     commits_text = review_input.commits.strip()
     if commits_text:
         if len(commits_text) > MAX_REVIEW_COMMITS_CHARS:
@@ -289,9 +298,6 @@ def build_review_prompt_with_meta(review_input: ReviewInput) -> BuiltReviewPromp
         truncated_commits = truncate_review_section(
             commits_text, MAX_REVIEW_COMMITS_CHARS
         )
-        commits_tag = _choose_section_tag("commits", truncated_commits)
-        data_sections.append(f"<{commits_tag}>\n{truncated_commits}\n</{commits_tag}>")
-        active_tags.append(commits_tag)
 
     if len(review_input.diff) > MAX_REVIEW_DIFF_CHARS:
         truncated.append(
@@ -302,7 +308,23 @@ def build_review_prompt_with_meta(review_input: ReviewInput) -> BuiltReviewPromp
             )
         )
     truncated_diff = truncate_review_section(review_input.diff, MAX_REVIEW_DIFF_CHARS)
-    diff_tag = _choose_section_tag("diff", truncated_diff)
+
+    all_data = "\n".join(
+        part for part in (truncated_context, truncated_commits, truncated_diff) if part
+    )
+    context_tag: str | None = None
+    if truncated_context:
+        context_tag = _choose_section_tag("context", all_data)
+        data_sections.append(f"<{context_tag}>\n{truncated_context}\n</{context_tag}>")
+        active_tags.append(context_tag)
+
+    commits_tag: str | None = None
+    if truncated_commits:
+        commits_tag = _choose_section_tag("commits", all_data)
+        data_sections.append(f"<{commits_tag}>\n{truncated_commits}\n</{commits_tag}>")
+        active_tags.append(commits_tag)
+
+    diff_tag = _choose_section_tag("diff", all_data)
     data_sections.append(f"<{diff_tag}>\n{truncated_diff}\n</{diff_tag}>")
     active_tags.append(diff_tag)
 
