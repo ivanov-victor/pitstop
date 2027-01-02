@@ -2817,3 +2817,233 @@ def test_main_auto_commit_fails_fast_on_dirty_tree_before_stages(
     )
     cli.main()
     assert events == [("lint", "ruff check ."), ("push", True, True), "pr"]
+
+
+def test_get_bundled_skill_text():
+    text = cli.get_bundled_skill_text()
+    assert text.startswith("---\n")
+    assert "name: pitstop" in text
+    assert "pitstop skill install" in text
+
+
+def test_main_skill_show_outside_git_repo(monkeypatch, capsys):
+    monkeypatch.setattr(
+        cli,
+        "get_repo_root",
+        lambda: pytest.fail("skill show must not require a git repo"),
+    )
+    monkeypatch.setattr(sys, "argv", ["pitstop", "skill", "show"])
+    cli.main()
+    assert capsys.readouterr().out == cli.get_bundled_skill_text()
+
+
+def test_main_skill_without_subcommand_exits_cleanly(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["pitstop", "skill"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert exc_info.value.code == 0
+
+
+def test_install_skill_idempotent_force_dir_and_symlink(monkeypatch, tmp_path: Path, capsys):
+    monkeypatch.setattr(
+        cli,
+        "get_repo_root",
+        lambda: pytest.fail("skill install must not require a git repo"),
+    )
+    dest = cli.get_skill_install_path()
+
+    # Fresh install via CLI
+    monkeypatch.setattr(sys, "argv", ["pitstop", "skill", "install"])
+    cli.main()
+    assert dest.read_text(encoding="utf-8") == cli.get_bundled_skill_text()
+    assert "Скилл установлен" in capsys.readouterr().out
+
+    # Second call is idempotent
+    cli.main()
+    assert "уже актуален" in capsys.readouterr().out
+
+    # Modified file refuses overwrite without --force, overwrites with --force
+    dest.write_text("custom edit\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "--force" in str(exc_info.value)
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "skill", "install", "--force"])
+    cli.main()
+    assert dest.read_text(encoding="utf-8") == cli.get_bundled_skill_text()
+
+    # Symlink refuses without --force, replaced cleanly with --force
+    external = tmp_path / "external.md"
+    external.write_text("EXTERNAL\n", encoding="utf-8")
+    dest.unlink()
+    dest.symlink_to(external)
+    with pytest.raises(ValueError, match="--force"):
+        cli.install_skill(dest, force=False)
+    assert dest.is_symlink()
+
+    _, changed = cli.install_skill(dest, force=True)
+    assert changed is True
+    assert not dest.is_symlink()
+    assert dest.read_text(encoding="utf-8") == cli.get_bundled_skill_text()
+    assert external.read_text(encoding="utf-8") == "EXTERNAL\n"
+
+    # Directory at target fails cleanly
+    dir_target = tmp_path / "dir_skill"
+    dir_target.mkdir()
+    with pytest.raises(ValueError, match="директория"):
+        cli.install_skill(dir_target, force=True)
+
+
+def test_sync_installed_skill_auto_update_and_conflicts(
+    monkeypatch, tmp_path: Path, capsys
+):
+    dest = tmp_path / "agents" / "pitstop" / "SKILL.md"
+    meta_path = cli.get_skill_meta_path(dest)
+
+    # Not installed -> no-op
+    assert cli.sync_installed_skill(dest) == "not_installed"
+    assert not meta_path.exists()
+
+    # Install v1
+    monkeypatch.setattr(cli, "get_bundled_skill_text", lambda: "---\nname: pitstop\n---\nv1\n")
+    installed, changed = cli.install_skill(dest)
+    assert installed == dest and changed is True
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["auto_update"] is True
+    assert cli.sync_installed_skill(dest) == "up_to_date"
+
+    # Upgrade to v2 -> auto-updates silently with stderr notice
+    monkeypatch.setattr(cli, "get_bundled_skill_text", lambda: "---\nname: pitstop\n---\nv2\n")
+    assert cli.sync_installed_skill(dest) == "updated"
+    assert dest.read_text(encoding="utf-8").endswith("v2\n")
+    assert "обновлён" in capsys.readouterr().err
+
+    # Unmodified older skill also upgrades cleanly via install_skill without --force
+    monkeypatch.setattr(cli, "get_bundled_skill_text", lambda: "---\nname: pitstop\n---\nv3\n")
+    _, changed = cli.install_skill(dest, force=False)
+    assert changed is True
+    assert dest.read_text(encoding="utf-8").endswith("v3\n")
+
+    # Manual edit -> skipped with warning, never overwritten
+    dest.write_text("user edited skill\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "get_bundled_skill_text", lambda: "---\nname: pitstop\n---\nv4\n")
+    assert cli.sync_installed_skill(dest) == "skipped"
+    assert dest.read_text(encoding="utf-8") == "user edited skill\n"
+    assert "изменён вручную" in capsys.readouterr().err
+
+    # Re-install with --force restores and keeps auto_update on
+    _, changed = cli.install_skill(dest, force=True)
+    assert changed is True
+    assert dest.read_text(encoding="utf-8").endswith("v4\n")
+
+    # Symlink replacement -> skipped with warning
+    ext = tmp_path / "ext.md"
+    ext.write_text("EXT\n", encoding="utf-8")
+    dest.unlink()
+    dest.symlink_to(ext)
+    assert cli.sync_installed_skill(dest) == "skipped"
+    assert dest.is_symlink()
+    assert "изменён или заменён" in capsys.readouterr().err
+
+    # Restore real file and toggle auto-update via CLI
+    monkeypatch.setattr(cli, "get_skill_install_path", lambda: dest)
+    cli.install_skill(dest, force=True)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "skill", "auto-update", "off"])
+    cli.main()
+    assert "выключено" in capsys.readouterr().out
+    monkeypatch.setattr(cli, "get_bundled_skill_text", lambda: "---\nname: pitstop\n---\nv5\n")
+    assert cli.sync_installed_skill(dest) == "disabled"
+    assert dest.read_text(encoding="utf-8").endswith("v4\n")
+
+    # String "false" in meta must be treated as disabled, not truthy
+    meta_path.write_text(
+        json.dumps(
+            {
+                "sha256": cli._sha256_bytes(dest.read_bytes()),
+                "auto_update": "false",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert cli.sync_installed_skill(dest) == "disabled"
+    assert dest.read_text(encoding="utf-8").endswith("v4\n")
+
+    monkeypatch.setattr(sys, "argv", ["pitstop", "skill", "auto-update", "on"])
+    cli.main()
+    assert "включено" in capsys.readouterr().out
+    assert cli.sync_installed_skill(dest) == "updated"
+    assert dest.read_text(encoding="utf-8").endswith("v5\n")
+
+    # auto-update before install fails cleanly
+    missing = tmp_path / "missing" / "SKILL.md"
+    monkeypatch.setattr(cli, "get_skill_install_path", lambda: missing)
+    monkeypatch.setattr(sys, "argv", ["pitstop", "skill", "auto-update", "on"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "pitstop skill install" in str(exc_info.value)
+
+    # OSError in sync is swallowed gracefully
+    def raise_oserror():
+        raise OSError("disk error")
+
+    monkeypatch.setattr(cli, "get_bundled_skill_text", raise_oserror)
+    assert cli.sync_installed_skill(dest) == "error"
+
+
+def test_skill_safety_meta_symlink_missing_meta_bytes_and_atomic_write(
+    monkeypatch, tmp_path: Path
+):
+    dest = tmp_path / "agents" / "pitstop" / "SKILL.md"
+    meta_path = cli.get_skill_meta_path(dest)
+    bundled_text = "---\nname: pitstop\n---\nline1\nline2\n"
+    monkeypatch.setattr(cli, "get_bundled_skill_text", lambda: bundled_text)
+
+    # 1. Exact LF byte fidelity
+    cli.install_skill(dest)
+    assert dest.read_bytes() == bundled_text.encode("utf-8")
+
+    # 2. Missing/corrupted meta refuses auto-update on manually modified file
+    meta_path.write_text("{broken json", encoding="utf-8")
+    dest.write_text("user edit\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Метаданные скилла отсутствуют или повреждены"):
+        cli.set_skill_auto_update(True, dest)
+    assert dest.read_text(encoding="utf-8") == "user edit\n"
+
+    # Missing meta succeeds when file matches bundled bytes
+    meta_path.unlink()
+    dest.write_bytes(bundled_text.encode("utf-8"))
+    cli.set_skill_auto_update(True, dest)
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["auto_update"] is True
+
+    # 3. Symlink at meta path is refused without --force and never touches target
+    external_meta = tmp_path / "external.json"
+    external_meta.write_text("KEEP ME\n", encoding="utf-8")
+    meta_path.unlink()
+    meta_path.symlink_to(external_meta)
+
+    with pytest.raises(ValueError, match="симлинк"):
+        cli.install_skill(dest, force=False)
+    assert external_meta.read_text(encoding="utf-8") == "KEEP ME\n"
+
+    with pytest.raises(ValueError, match="симлинк"):
+        cli.set_skill_auto_update(False, dest)
+    assert external_meta.read_text(encoding="utf-8") == "KEEP ME\n"
+
+    # --force replaces symlink with real file, leaving target intact
+    cli.install_skill(dest, force=True)
+    assert not meta_path.is_symlink()
+    assert external_meta.read_text(encoding="utf-8") == "KEEP ME\n"
+
+    # 4. Atomic write rollback preserves existing file and cleans up temp file
+    dest.write_bytes(b"ORIGINAL\n")
+
+    def fail_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        cli._atomic_write_bytes(dest, b"PARTIAL")
+    assert dest.read_bytes() == b"ORIGINAL\n"
+    leftovers = [p.name for p in dest.parent.iterdir() if ".tmp-" in p.name]
+    assert leftovers == []
