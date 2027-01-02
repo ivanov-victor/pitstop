@@ -1514,7 +1514,7 @@ def sync_installed_skill(target_path: Path | None = None) -> str:
         if not meta_path.exists() and not meta_path.is_symlink():
             return "not_installed"
         meta = _read_skill_meta(meta_path)
-        if meta is None or not bool(meta.get("auto_update", False)):
+        if meta is None or meta.get("auto_update") is not True:
             return "disabled"
 
         bundled_bytes = get_bundled_skill_text().encode("utf-8")

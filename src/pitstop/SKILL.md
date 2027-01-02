@@ -62,7 +62,7 @@ Expect the following exact behavior when running non-interactively:
 
 ## Failure Recovery
 
-- **Rebase conflict:** resolve conflicts, run `git add . && git rebase --continue` (or `git rebase --abort`), then resume with `pitstop run --from lint`.
+- **Rebase conflict:** resolve conflicts, run `git add <resolved-files> && git rebase --continue` (or `git rebase --abort`), then resume with `pitstop run --from lint`.
 - **Dirty tree at `-y` start:** inspect with `git status`, commit or stash intentional changes (or pass `--no-auto-commit`), then rerun.
 - **New untracked or staged files before `push`:** inspect `git status`, commit or remove/gitignore the listed files manually, then resume with `pitstop run --from push`.
 - **Missing `.pitstop.toml`:** run `pitstop init`, configure `[commands]`, or skip check stages with `--skip lint,test`.

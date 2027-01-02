@@ -2955,6 +2955,20 @@ def test_sync_installed_skill_auto_update_and_conflicts(
     assert cli.sync_installed_skill(dest) == "disabled"
     assert dest.read_text(encoding="utf-8").endswith("v4\n")
 
+    # String "false" in meta must be treated as disabled, not truthy
+    meta_path.write_text(
+        json.dumps(
+            {
+                "sha256": cli._sha256_bytes(dest.read_bytes()),
+                "auto_update": "false",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert cli.sync_installed_skill(dest) == "disabled"
+    assert dest.read_text(encoding="utf-8").endswith("v4\n")
+
     monkeypatch.setattr(sys, "argv", ["pitstop", "skill", "auto-update", "on"])
     cli.main()
     assert "включено" in capsys.readouterr().out
