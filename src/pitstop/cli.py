@@ -38,6 +38,15 @@ from pitstop.pr import (
     resolve_pr_draft,
     resolve_pr_lang,
 )
+from pitstop.review import (
+    ReviewContextError,
+    ReviewContextFile,
+    ReviewInput,
+    build_review_fix_prompt,
+    build_review_prompt,
+    get_review_commits,
+    load_review_context_files,
+)
 
 LINT_CHECK_CMD = "ruff check ."
 LINT_FIX_CMD = "ruff check --fix ."
@@ -833,18 +842,19 @@ def ai_review(
     fix_agent: str | Sequence[str] | None = None,
     yes: bool = False,
     max_review_rounds: int | None = None,
+    context_files: Sequence[ReviewContextFile] = (),
+    notes: Sequence[str] = (),
 ) -> None:
     """Проводит AI-ревью diff и при выборе 'f' исправляет замечания с повторной проверкой."""
     review_agents = _normalize_agents(agent)
     if not review_agents:
         sys.exit(f"\n❌ Не найден ни один AI-агент ({', '.join(AGENT_NAMES)}).")
     fix_agents = _normalize_agents(fix_agent) if fix_agent is not None else review_agents
-    review_prompt = (
-        "Сделай краткое код-ревью этого diff. Укажи только реальные баги и риски."
-    )
     effective_review_rounds = resolve_max_review_rounds(
         max_review_rounds, max_fix=max_fix_attempts, yes=yes
     )
+    cleaned_notes = tuple(note.strip() for note in notes if note.strip())
+    ctx_tuple = tuple(context_files)
     fix_rounds = 0
 
     while True:
@@ -862,10 +872,30 @@ def ai_review(
                 )
             return
 
-        truncated_diff = truncate_text(diff)
+        commits = get_review_commits(base_branch)
+        prompt = build_review_prompt(
+            ReviewInput(
+                diff=diff,
+                commits=commits,
+                context_files=ctx_tuple,
+                notes=cleaned_notes,
+            )
+        )
+        context_summary_parts: list[str] = []
+        if ctx_tuple:
+            labels = ", ".join(item.label for item in ctx_tuple)
+            context_summary_parts.append(f"файлы ({labels})")
+        if cleaned_notes:
+            context_summary_parts.append(f"заметки ({len(cleaned_notes)})")
+        if commits:
+            commit_count = len([line for line in commits.splitlines() if line.strip()])
+            context_summary_parts.append(f"коммиты ветки ({commit_count})")
+        if context_summary_parts:
+            print(f"📎 Контекст ревью: {', '.join(context_summary_parts)}")
+
         print(f"\n🤖 Запускаю AI-ревью через {review_agents[0]}...")
         _, review = run_agent_with_fallback(
-            f"{review_prompt}\n\n```diff\n{truncated_diff}\n```",
+            prompt,
             agents=review_agents,
             capture=True,
             require_non_empty=True,
@@ -929,12 +959,7 @@ def ai_review(
                 f"\n🔧 Раунд автоисправления review "
                 f"{fix_rounds + 1}/{effective_review_rounds} через {fix_agents[0]}..."
             )
-            fix_prompt = (
-                "По результатам код-ревью ниже исправь только реальные баги и риски "
-                "минимальными правками в файлах проекта. "
-                "Не запускай shell-команды самостоятельно.\n\n"
-                f"{review}"
-            )
+            fix_prompt = build_review_fix_prompt(review)
             before = _get_worktree_fingerprint()
             used_agent, _ = run_agent_with_fallback(
                 fix_prompt, agents=fix_agents, allow_edits=True
@@ -1291,6 +1316,8 @@ def build_stages(
     pr_draft: bool = False,
     max_review_rounds: int | None = None,
     auto_commit: bool | Callable[[], bool] = False,
+    review_context: Sequence[ReviewContextFile] = (),
+    review_notes: Sequence[str] = (),
 ) -> list[tuple[str, Callable[[], None]]]:
     """Собирает список стадий пайплайна в порядке выполнения."""
     active_agents = _normalize_agents(agent)
@@ -1331,6 +1358,8 @@ def build_stages(
                 fix_agent=active_agent_arg,
                 yes=yes,
                 max_review_rounds=max_review_rounds,
+                context_files=review_context,
+                notes=review_notes,
             ),
         ),
         (
@@ -1610,6 +1639,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="AI-агент только для стадии review (переопределяет --agent и конфиг)",
     )
     run_parser.add_argument(
+        "--context",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Файл с контекстом задачи для AI-ревью (можно повторять флаг)",
+    )
+    run_parser.add_argument(
+        "--note",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Короткая текстовая заметка о цели задачи для AI-ревью (можно повторять флаг)",
+    )
+    run_parser.add_argument(
         "--pr-lang",
         choices=PR_LANGS,
         default=None,
@@ -1841,6 +1884,7 @@ def main() -> None:
     if args.command != "run":
         sys.exit(f"Неизвестная команда: {args.command}")
 
+    caller_cwd = Path.cwd()
     repo_root = get_repo_root()
     os.chdir(repo_root)
     ensure_no_rebase_in_progress()
@@ -1963,6 +2007,20 @@ def main() -> None:
         user_agents,
         max_review_rounds=max_review_rounds,
     )
+    review_context: tuple[ReviewContextFile, ...] = ()
+    review_notes: tuple[str, ...] = ()
+    if "review" in active_stages:
+        try:
+            review_context = load_review_context_files(
+                args.context,
+                config_paths=config.review.context if config is not None else (),
+                repo_root=repo_root,
+                cli_base_dir=caller_cwd,
+            )
+        except ReviewContextError as err:
+            sys.exit(f"\n❌ {err}")
+        review_notes = tuple(note.strip() for note in args.note if note.strip())
+
     auto_commit_enabled = should_auto_commit(
         yes=args.yes,
         no_auto_commit=args.no_auto_commit,
@@ -2000,6 +2058,8 @@ def main() -> None:
         pr_draft=pr_draft,
         max_review_rounds=max_review_rounds,
         auto_commit=_can_auto_commit,
+        review_context=review_context,
+        review_notes=review_notes,
     ):
         if name == args.start_from:
             started = True

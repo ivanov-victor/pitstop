@@ -14,10 +14,11 @@ DEFAULT_PR_LANG = "en"
 CONFIG_FILENAME = ".pitstop.toml"
 USER_CONFIG_RELPATH = Path("pitstop") / "config.toml"
 
-ALLOWED_TOP_KEYS = frozenset({"commands", "pr", "pipeline"})
+ALLOWED_TOP_KEYS = frozenset({"commands", "pr", "pipeline", "review"})
 ALLOWED_COMMAND_KEYS = frozenset({"lint", "lint_fix", "test"})
 ALLOWED_PR_KEYS = frozenset({"lang", "draft"})
 ALLOWED_PIPELINE_KEYS = frozenset({"skip"})
+ALLOWED_REVIEW_KEYS = frozenset({"context"})
 ALLOWED_USER_TOP_KEYS = frozenset({"agents", "pr"})
 ALLOWED_AGENTS_KEYS = frozenset({"default", "review"})
 
@@ -69,6 +70,13 @@ class PipelineConfig:
 
 
 @dataclass(frozen=True)
+class ReviewConfig:
+    """Настройки AI-ревью из секции [review]."""
+
+    context: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PitstopConfig:
     """Загруженная конфигурация репозитория (.pitstop.toml)."""
 
@@ -76,6 +84,7 @@ class PitstopConfig:
     path: Path
     pr: PRConfig = field(default_factory=PRConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
 
 
 @dataclass(frozen=True)
@@ -222,6 +231,44 @@ def _parse_pipeline_section(raw: object, source_name: str) -> PipelineConfig:
     return PipelineConfig(skip=frozenset(stages))
 
 
+def _parse_review_section(raw: object, source_name: str) -> ReviewConfig:
+    """Валидирует секцию [review]."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Секция [review] в {source_name} должна быть таблицей.")
+    unknown = sorted(set(raw.keys()) - ALLOWED_REVIEW_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"Неизвестные ключи в [review] ({source_name}): {', '.join(unknown)}. "
+            f"Допустимы: {', '.join(sorted(ALLOWED_REVIEW_KEYS))}."
+        )
+    if "context" not in raw:
+        return ReviewConfig()
+    raw_context = raw["context"]
+    if not isinstance(raw_context, list):
+        raise ConfigError(
+            f"Значение review.context в {source_name} должно быть списком строк."
+        )
+    paths: list[str] = []
+    for item in raw_context:
+        if not isinstance(item, str):
+            raise ConfigError(
+                f"Все элементы review.context в {source_name} должны быть строками."
+            )
+        cleaned = item.strip()
+        if not cleaned:
+            raise ConfigError(
+                f"Элементы review.context в {source_name} не могут быть пустыми строками."
+            )
+        rel = Path(cleaned)
+        if rel.is_absolute() or cleaned.startswith("~") or ".." in rel.parts:
+            raise ConfigError(
+                f"Недопустимый путь '{item}' в review.context ({source_name}): "
+                "разрешены только относительные пути внутри репозитория без '~' и '..'."
+            )
+        paths.append(cleaned)
+    return ReviewConfig(context=tuple(dict.fromkeys(paths)))
+
+
 def _parse_agent_priority_list(
     key: str, raw: object, source_name: str
 ) -> tuple[str, ...]:
@@ -339,12 +386,18 @@ def load_config(
         if "pipeline" in data
         else PipelineConfig()
     )
+    review_cfg = (
+        _parse_review_section(data["review"], CONFIG_FILENAME)
+        if "review" in data
+        else ReviewConfig()
+    )
 
     return PitstopConfig(
         commands=commands,
         path=cfg_path,
         pr=pr_cfg,
         pipeline=pipeline_cfg,
+        review=review_cfg,
     )
 
 
@@ -415,6 +468,10 @@ def render_init_template(repo_root: Path) -> str:
             "# One-off skip via CLI: pitstop run --skip rebase,review\n"
             "[pipeline]\n"
             '# skip = ["rebase", "review"]\n'
+            "\n"
+            "# Optional context files for AI review (relative paths inside this repo).\n"
+            "[review]\n"
+            '# context = ["README.md"]\n'
         )
     if _is_python_repo(repo_root):
         return (
@@ -434,6 +491,10 @@ def render_init_template(repo_root: Path) -> str:
             "# One-off skip via CLI: pitstop run --skip rebase,review\n"
             "[pipeline]\n"
             '# skip = ["rebase", "review"]\n'
+            "\n"
+            "# Optional context files for AI review (relative paths inside this repo).\n"
+            "[review]\n"
+            '# context = ["README.md"]\n'
         )
     return (
         "# Configure check commands for your project, e.g.:\n"
@@ -454,6 +515,10 @@ def render_init_template(repo_root: Path) -> str:
         "# One-off skip via CLI: pitstop run --skip rebase,review\n"
         "[pipeline]\n"
         '# skip = ["rebase", "review"]\n'
+        "\n"
+        "# Optional context files for AI review (relative paths inside this repo).\n"
+        "[review]\n"
+        '# context = ["README.md"]\n'
     )
 
 

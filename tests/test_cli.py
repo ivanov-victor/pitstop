@@ -3047,3 +3047,140 @@ def test_skill_safety_meta_symlink_missing_meta_bytes_and_atomic_write(
     assert dest.read_bytes() == b"ORIGINAL\n"
     leftovers = [p.name for p in dest.parent.iterdir() if ".tmp-" in p.name]
     assert leftovers == []
+
+
+def test_build_parser_review_context_and_note_repeatable():
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--context",
+            "docs/plan.md",
+            "--context",
+            "notes.md",
+            "--note",
+            "First note",
+            "--note",
+            "Second note",
+        ]
+    )
+    assert args.context == ["docs/plan.md", "notes.md"]
+    assert args.note == ["First note", "Second note"]
+
+
+def test_ai_review_includes_context_notes_and_commits(monkeypatch, capsys):
+    prompts: list[str] = []
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "+x = 1\n")
+    monkeypatch.setattr(
+        cli,
+        "get_review_commits",
+        lambda base_branch="main": "- abc1234 feat: deliberate tradeoff",
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: prompts.append(prompt) or "No blocking bugs",
+    )
+
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        yes=True,
+        context_files=(
+            cli.ReviewContextFile(label="docs/plan.md", content="Keep API flat."),
+        ),
+        notes=("Approved by team",),
+    )
+
+    assert len(prompts) == 1
+    assert "<context>" in prompts[0]
+    assert "### docs/plan.md" in prompts[0]
+    assert "Keep API flat." in prompts[0]
+    assert "- Approved by team" in prompts[0]
+    assert "<commits>" in prompts[0]
+    assert "- abc1234 feat: deliberate tradeoff" in prompts[0]
+    assert "<diff>\n+x = 1\n\n</diff>" in prompts[0] or "<diff>\n+x = 1\n</diff>" in prompts[0]
+    out = capsys.readouterr().out
+    assert "📎 Контекст ревью:" in out
+    assert "docs/plan.md" in out
+    assert "заметки (1)" in out
+    assert "коммиты ветки (1)" in out
+
+
+def test_main_loads_review_context_from_caller_cwd_and_fails_fast(
+    monkeypatch, tmp_path: Path
+):
+    repo = tmp_path / "repo"
+    subdir = repo / "sub"
+    docs = repo / "docs"
+    subdir.mkdir(parents=True)
+    docs.mkdir(parents=True)
+    (docs / "plan.md").write_text("Repo plan\n", encoding="utf-8")
+    (subdir / "task.md").write_text("Subdir task\n", encoding="utf-8")
+    (repo / cli.CONFIG_FILENAME).write_text(
+        '[commands]\nlint = "echo ok"\ntest = "echo ok"\n'
+        '[review]\ncontext = ["docs/plan.md"]\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(subdir)
+    monkeypatch.setattr(cli, "get_repo_root", lambda: repo)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/ctx")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli, "resolve_agent_chain", lambda *a, **kw: ("agy",))
+
+    seen = {}
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda *a, **kw: seen.update(
+            context_files=kw.get("context_files"), notes=kw.get("notes")
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pitstop",
+            "run",
+            "--from",
+            "lint",
+            "--local",
+            "--context",
+            "task.md",
+            "--note",
+            "  Keep simple  ",
+            "--note",
+            "   ",
+        ],
+    )
+    monkeypatch.setattr(cli, "_run_lint_stage", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_run_test_stage", lambda *a, **kw: None)
+
+    cli.main()
+    assert [item.label for item in seen["context_files"]] == [
+        "docs/plan.md",
+        "sub/task.md",
+    ]
+    assert seen["notes"] == ("Keep simple",)
+
+    # Missing --context fails fast before lint/test run
+    monkeypatch.chdir(subdir)
+    stage_ran = []
+    monkeypatch.setattr(
+        cli, "_run_lint_stage", lambda *a, **kw: stage_ran.append("lint")
+    )
+    monkeypatch.setattr(
+        cli, "_run_test_stage", lambda *a, **kw: stage_ran.append("test")
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "lint", "--local", "--context", "missing.md"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "Не удалось открыть файл контекста" in str(exc_info.value)
+    assert stage_ran == []
