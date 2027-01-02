@@ -3047,3 +3047,196 @@ def test_skill_safety_meta_symlink_missing_meta_bytes_and_atomic_write(
     assert dest.read_bytes() == b"ORIGINAL\n"
     leftovers = [p.name for p in dest.parent.iterdir() if ".tmp-" in p.name]
     assert leftovers == []
+
+
+def test_build_parser_review_context_and_note_repeatable():
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--context",
+            "docs/plan.md",
+            "--context",
+            "notes.md",
+            "--note",
+            "First note",
+            "--note",
+            "Second note",
+        ]
+    )
+    assert args.context == ["docs/plan.md", "notes.md"]
+    assert args.note == ["First note", "Second note"]
+
+
+def test_ai_review_includes_context_notes_and_commits(monkeypatch, capsys):
+    prompts: list[str] = []
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "+x = 1\n")
+    monkeypatch.setattr(
+        cli,
+        "get_review_commits",
+        lambda base_branch="main": "- abc1234 feat: deliberate tradeoff",
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_agent",
+        lambda prompt, **kwargs: prompts.append(prompt) or "No blocking bugs",
+    )
+
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        yes=True,
+        context_files=(
+            cli.ReviewContextFile(label="docs/plan.md", content="Keep API flat."),
+        ),
+        notes=("Approved by team",),
+    )
+
+    assert len(prompts) == 1
+    assert "<context>" in prompts[0]
+    assert "### docs/plan.md" in prompts[0]
+    assert "Keep API flat." in prompts[0]
+    assert "- Approved by team" in prompts[0]
+    assert "<commits>" in prompts[0]
+    assert "- abc1234 feat: deliberate tradeoff" in prompts[0]
+    assert "<diff>\n+x = 1\n\n</diff>" in prompts[0] or "<diff>\n+x = 1\n</diff>" in prompts[0]
+    out = capsys.readouterr().out
+    assert "📎 Контекст ревью:" in out
+    assert "docs/plan.md" in out
+    assert "заметки (1)" in out
+    assert "коммиты ветки (1)" in out
+
+
+def test_main_loads_review_context_from_caller_cwd_and_fails_fast(
+    monkeypatch, tmp_path: Path
+):
+    repo = tmp_path / "repo"
+    subdir = repo / "sub"
+    docs = repo / "docs"
+    subdir.mkdir(parents=True)
+    docs.mkdir(parents=True)
+    (docs / "plan.md").write_text("Repo plan\n", encoding="utf-8")
+    (subdir / "task.md").write_text("Subdir task\n", encoding="utf-8")
+    (repo / cli.CONFIG_FILENAME).write_text(
+        '[commands]\nlint = "echo ok"\ntest = "echo ok"\n'
+        '[review]\ncontext = ["docs/plan.md"]\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(subdir)
+    monkeypatch.setattr(cli, "get_repo_root", lambda: repo)
+    monkeypatch.setattr(cli, "is_rebase_in_progress", lambda: False)
+    monkeypatch.setattr(cli, "get_base_branch", lambda: "main")
+    monkeypatch.setattr(cli, "get_current_branch", lambda: "feat/ctx")
+    monkeypatch.setattr(cli, "has_uncommitted_changes", lambda: False)
+    monkeypatch.setattr(cli, "resolve_agent_chain", lambda *a, **kw: ("agy",))
+
+    seen = {}
+    monkeypatch.setattr(
+        cli,
+        "ai_review",
+        lambda *a, **kw: seen.update(
+            context_files=kw.get("context_files"), notes=kw.get("notes")
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pitstop",
+            "run",
+            "--from",
+            "lint",
+            "--local",
+            "--context",
+            "task.md",
+            "--note",
+            "  Keep simple  ",
+            "--note",
+            "   ",
+        ],
+    )
+    monkeypatch.setattr(cli, "_run_lint_stage", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "_run_test_stage", lambda *a, **kw: None)
+
+    cli.main()
+    assert [item.label for item in seen["context_files"]] == [
+        "docs/plan.md",
+        "sub/task.md",
+    ]
+    assert seen["notes"] == ("Keep simple",)
+
+    # Missing --context fails fast before lint/test run
+    monkeypatch.chdir(subdir)
+    stage_ran = []
+    monkeypatch.setattr(
+        cli, "_run_lint_stage", lambda *a, **kw: stage_ran.append("lint")
+    )
+    monkeypatch.setattr(
+        cli, "_run_test_stage", lambda *a, **kw: stage_ran.append("test")
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["pitstop", "run", "--from", "lint", "--local", "--context", "missing.md"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert "Не удалось открыть файл контекста" in str(exc_info.value)
+    assert stage_ran == []
+
+
+def test_ai_review_warns_and_records_truncation_in_report(monkeypatch, capsys):
+    big_diff = "D" * 124_500
+    big_ctx = cli.ReviewContextFile(label="docs/big.md", content="C" * 41_180)
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": big_diff)
+    monkeypatch.setattr(cli, "get_review_commits", lambda base_branch="main": "")
+    monkeypatch.setattr(cli, "run_agent", lambda prompt, **kwargs: "Looks fine")
+
+    report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        report=report,
+        yes=True,
+        context_files=(big_ctx,),
+    )
+    out = capsys.readouterr().out
+    assert "⚠️ Для AI-ревью часть данных обрезана:" in out
+    assert "context (25 000 из 41 196 симв.)" in out
+    assert "diff (100 000 из 124 500 симв.)" in out
+    rec = report.get("review")
+    assert rec is not None
+    assert (
+        rec.summary
+        == "AI review ran (-y, findings not triaged; truncated: context 25k/41k, diff 100k/124k)"
+    )
+
+    # Interactive approval also records compact k truncation ratios
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    approved_report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        report=approved_report,
+        yes=False,
+        context_files=(big_ctx,),
+    )
+    approved_rec = approved_report.get("review")
+    assert approved_rec is not None
+    assert approved_rec.summary == "AI review approved (truncated: context 25k/41k, diff 100k/124k)"
+
+    # Within limits: no warning and original summary string
+    capsys.readouterr()
+    monkeypatch.setattr(cli, "get_diff", lambda base_branch="main": "+x = 1\n")
+    clean_report = pr.PipelineReport(base_branch="main")
+    cli.ai_review(
+        max_fix_attempts=2,
+        agent="agy",
+        report=clean_report,
+        yes=True,
+    )
+    assert "обрезана" not in capsys.readouterr().out
+    clean_rec = clean_report.get("review")
+    assert clean_rec is not None
+    assert clean_rec.summary == "AI review ran (-y, findings not triaged)"

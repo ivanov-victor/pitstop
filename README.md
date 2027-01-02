@@ -33,6 +33,9 @@ draft = true
 
 [pipeline]
 skip = ["rebase", "review"]
+
+[review]
+context = ["docs/plan.md"]
 ```
 
 ## Common Flags (`pitstop run`)
@@ -47,6 +50,7 @@ skip = ["rebase", "review"]
 | `--pr-preview` | Print the generated PR draft without pushing or opening it |
 | `--no-fix` | Disable AI auto-fixing |
 | `--agent` / `--review-agent` | Choose `agy` or `codex` (globally or just for `review`) |
+| `--context <file>` / `--note <text>` | Pass task context files or short notes to AI review (repeatable; branch commits are included automatically) |
 | `--pr-lang <en\|ru>` | Set PR description language |
 
 Run `pitstop run --help` for the full flag list.

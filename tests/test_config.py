@@ -178,6 +178,7 @@ def test_render_init_template_detects_project_type_and_parses(tmp_path: Path):
     assert 'test = "pytest"' in py_tpl
     assert '\n[pr]\n# lang = "en"\n' in py_tpl
     assert '\n[pipeline]\n# skip = ["rebase", "review"]\n' in py_tpl
+    assert '\n[review]\n# context = ["README.md"]\n' in py_tpl
     assert "Default:" not in py_tpl
     assert "= false" not in py_tpl
     (py_dir / config.CONFIG_FILENAME).write_text(py_tpl, encoding="utf-8")
@@ -191,6 +192,7 @@ def test_render_init_template_detects_project_type_and_parses(tmp_path: Path):
     assert "Default:" not in other_tpl
     assert '\n[pr]\n# lang = "en"\n' in other_tpl
     assert '\n[pipeline]\n# skip = ["rebase", "review"]\n' in other_tpl
+    assert '\n[review]\n# context = ["README.md"]\n' in other_tpl
     assert "npm run lint" in other_tpl
     (other_dir / config.CONFIG_FILENAME).write_text(other_tpl, encoding="utf-8")
     loaded_other = config.load_config(other_dir)
@@ -431,3 +433,35 @@ def test_init_user_config_creates_parents_options_commented_and_respects_force(
 
     config.init_user_config(cfg_path, force=True)
     assert created.read_text(encoding="utf-8") == text
+
+
+def test_load_config_review_context_valid_and_dedup(tmp_path: Path):
+    (tmp_path / config.CONFIG_FILENAME).write_text(
+        "[review]\n"
+        'context = ["docs/plan.md", " README.md ", "docs/plan.md"]\n',
+        encoding="utf-8",
+    )
+    loaded = config.load_config(tmp_path)
+    assert loaded is not None
+    assert loaded.review.context == ("docs/plan.md", "README.md")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        'review = "bad"\n',
+        "[review]\nextra = ['a.md']\n",
+        '[review]\ncontext = "a.md"\n',
+        "[review]\ncontext = [123]\n",
+        '[review]\ncontext = ["   "]\n',
+        '[review]\ncontext = ["/abs/path.md"]\n',
+        '[review]\ncontext = ["~/notes.md"]\n',
+        '[review]\ncontext = ["../escape.md"]\n',
+        '[review]\ncontext = [".git/config"]\n',
+        '[review]\ncontext = ["sub/.git/HEAD"]\n',
+    ],
+)
+def test_load_config_rejects_invalid_review_section(tmp_path: Path, content: str):
+    (tmp_path / config.CONFIG_FILENAME).write_text(content, encoding="utf-8")
+    with pytest.raises(config.ConfigError):
+        config.load_config(tmp_path)

@@ -42,6 +42,9 @@ pitstop run -y --no-auto-commit
 
 # Override reviewer agent independently from fixer agent
 pitstop run -y --review-agent codex
+
+# Pass task context to AI review (repeatable; branch commits are included automatically)
+pitstop run -y --context docs/plan.md --note "Intentional API break approved"
 ```
 
 ## Headless (`-y` / `--yes`) Contracts
@@ -71,7 +74,7 @@ Expect the following exact behavior when running non-interactively:
 
 ## Configuration Reference
 
-- **Repo config (`.pitstop.toml`):** `[commands]` (`lint`, `lint_fix`, `test`), `[pr]` (`lang`, `draft`), `[pipeline]` (`skip`).
+- **Repo config (`.pitstop.toml`):** `[commands]` (`lint`, `lint_fix`, `test`), `[pr]` (`lang`, `draft`), `[pipeline]` (`skip`), `[review]` (`context`).
 - **User config (`~/.config/pitstop/config.toml`):** `[agents]` (`default`, `review`), `[pr]` (`lang`, `draft`).
 - **Environment variables:** `PITSTOP_AGENT`, `PITSTOP_REVIEW_AGENT`, `PITSTOP_PR_LANG`, `XDG_CONFIG_HOME`.
 - **Init command:** `pitstop init [--force] [--global]`.
