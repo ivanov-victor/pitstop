@@ -9,6 +9,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from importlib.metadata import PackageNotFoundError, version
+from importlib.resources import files
 from pathlib import Path
 
 from pitstop.config import (
@@ -48,6 +49,7 @@ AGENT_TIMEOUT_SECONDS = 330
 AGY_PRINT_TIMEOUT = "5m"
 GIT_NON_INTERACTIVE_TIMEOUT_SECONDS = 120
 AUTO_COMMIT_MESSAGE = "chore(pitstop): apply automated fixes"
+SKILL_META_FILENAME = ".pitstop-skill.json"
 DIFF_EXCLUDES = (
     ":(exclude)*.lock",
     ":(exclude)package-lock.json",
@@ -1362,6 +1364,152 @@ def get_version() -> str:
         return "0.0.0-dev"
 
 
+def get_skill_install_path() -> Path:
+    """Возвращает путь установки встроенного SKILL.md."""
+    return Path.home() / ".agents" / "skills" / "pitstop" / "SKILL.md"
+
+
+def get_skill_meta_path(skill_path: Path | None = None) -> Path:
+    """Возвращает путь файла метаданных (sha256 и auto_update) рядом со SKILL.md."""
+    return (skill_path or get_skill_install_path()).parent / SKILL_META_FILENAME
+
+
+def _sha256_bytes(data: bytes) -> str:
+    """Возвращает hex-хеш SHA-256 для переданных байтов."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_skill_meta(meta_path: Path) -> dict[str, object] | None:
+    """Читает JSON-метаданные скилла или возвращает None, если файл отсутствует или повреждён."""
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_skill_meta(meta_path: Path, *, sha256: str, auto_update: bool) -> None:
+    """Сохраняет JSON-метаданные установленного скилла."""
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(
+        json.dumps({"sha256": sha256, "auto_update": auto_update}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def get_bundled_skill_text() -> str:
+    """Читает текст встроенного SKILL.md из пакета pitstop."""
+    return files("pitstop").joinpath("SKILL.md").read_text(encoding="utf-8")
+
+
+def install_skill(
+    target_path: Path | None = None, *, force: bool = False
+) -> tuple[Path, bool]:
+    """Устанавливает встроенный SKILL.md и включает автообновление; возвращает (путь, обновлён)."""
+    dest = target_path or get_skill_install_path()
+    meta_path = get_skill_meta_path(dest)
+    content = get_bundled_skill_text()
+    bundled_hash = _sha256_bytes(content.encode("utf-8"))
+
+    if not dest.is_symlink() and dest.is_dir():
+        raise ValueError(
+            f"Не удалось перезаписать {dest}: по этому пути находится директория."
+        )
+    if dest.is_file() and not dest.is_symlink():
+        try:
+            existing_hash = _sha256_bytes(dest.read_bytes())
+        except OSError:
+            existing_hash = None
+        if existing_hash == bundled_hash:
+            _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+            return dest, False
+        meta = _read_skill_meta(meta_path)
+        is_unmodified_previous = (
+            meta is not None
+            and isinstance(meta.get("sha256"), str)
+            and existing_hash == meta["sha256"]
+        )
+        if not force and not is_unmodified_previous:
+            raise ValueError(
+                f"Файл скилла уже существует и отличается от встроенной версии ({dest}). "
+                "Используй 'pitstop skill install --force' для перезаписи."
+            )
+    elif (dest.exists() or dest.is_symlink()) and not force:
+        raise ValueError(
+            f"Файл скилла уже существует и отличается от встроенной версии ({dest}). "
+            "Используй 'pitstop skill install --force' для перезаписи."
+        )
+    if dest.is_symlink():
+        dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+    _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+    return dest, True
+
+
+def set_skill_auto_update(enabled: bool, target_path: Path | None = None) -> Path:
+    """Включает или выключает автообновление установленного SKILL.md."""
+    dest = target_path or get_skill_install_path()
+    meta_path = get_skill_meta_path(dest)
+    if not dest.is_file() or dest.is_symlink():
+        raise ValueError(
+            "Скилл pitstop не установлен. Сначала выполни 'pitstop skill install'."
+        )
+    meta = _read_skill_meta(meta_path)
+    sha = (
+        meta["sha256"]
+        if meta is not None and isinstance(meta.get("sha256"), str)
+        else _sha256_bytes(dest.read_bytes())
+    )
+    _write_skill_meta(meta_path, sha256=sha, auto_update=enabled)
+    return dest
+
+
+def sync_installed_skill(target_path: Path | None = None) -> str:
+    """Тихо обновляет установленный SKILL.md, если включено автообновление и файл не правился."""
+    try:
+        dest = target_path or get_skill_install_path()
+        meta_path = get_skill_meta_path(dest)
+        if not meta_path.exists() and not meta_path.is_symlink():
+            return "not_installed"
+        meta = _read_skill_meta(meta_path)
+        if meta is None or not bool(meta.get("auto_update", False)):
+            return "disabled"
+
+        bundled = get_bundled_skill_text()
+        bundled_hash = _sha256_bytes(bundled.encode("utf-8"))
+        if dest.is_symlink() or not dest.is_file():
+            print(
+                f"⚠️ Автообновление скилла пропущено: {dest} изменён или заменён. "
+                "Проверь и выполни 'pitstop skill install --force'.",
+                file=sys.stderr,
+            )
+            return "skipped"
+
+        current_hash = _sha256_bytes(dest.read_bytes())
+        if current_hash == bundled_hash:
+            if meta.get("sha256") != bundled_hash:
+                _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+            return "up_to_date"
+        if current_hash == meta.get("sha256"):
+            dest.write_text(bundled, encoding="utf-8")
+            _write_skill_meta(meta_path, sha256=bundled_hash, auto_update=True)
+            print(f"ℹ️ Скилл pitstop обновлён: {dest}", file=sys.stderr)
+            return "updated"
+
+        print(
+            f"⚠️ Автообновление скилла пропущено: {dest} изменён вручную. "
+            "Проверь и выполни 'pitstop skill install --force'.",
+            file=sys.stderr,
+        )
+        return "skipped"
+    except OSError:
+        return "error"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Создаёт парсер аргументов CLI с подкомандой run и флагом --version."""
     parser = argparse.ArgumentParser(
@@ -1474,6 +1622,33 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Создать глобальный пользовательский конфиг (~/.config/pitstop/config.toml)",
     )
+    skill_parser = subparsers.add_parser(
+        "skill",
+        help="Установить или показать встроенный SKILL.md для AI-агентов",
+    )
+    skill_subparsers = skill_parser.add_subparsers(dest="skill_command")
+    skill_install_parser = skill_subparsers.add_parser(
+        "install",
+        help="Установить SKILL.md в ~/.agents/skills/pitstop/SKILL.md",
+    )
+    skill_install_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Перезаписать существующий SKILL.md",
+    )
+    skill_subparsers.add_parser(
+        "show",
+        help="Вывести встроенный SKILL.md в stdout",
+    )
+    skill_auto_parser = skill_subparsers.add_parser(
+        "auto-update",
+        help="Включить или выключить автообновление SKILL.md",
+    )
+    skill_auto_parser.add_argument(
+        "state",
+        choices=("on", "off"),
+        help="Режим автообновления: on или off",
+    )
     return parser
 
 
@@ -1564,6 +1739,33 @@ def main() -> None:
     if args.command is None:
         parser.print_help(sys.stderr)
         sys.exit(2)
+    if args.command == "skill":
+        if args.skill_command is None:
+            parser.parse_args(["skill", "-h"])
+            sys.exit(2)
+        if args.skill_command == "show":
+            print(get_bundled_skill_text(), end="")
+            return
+        if args.skill_command == "install":
+            try:
+                dest, changed = install_skill(force=args.force)
+            except (ValueError, OSError) as err:
+                sys.exit(f"\n❌ {err}")
+            if changed:
+                print(f"✅ Скилл установлен: {dest}")
+            else:
+                print(f"✅ Скилл уже актуален: {dest}")
+            return
+        if args.skill_command == "auto-update":
+            enabled = args.state == "on"
+            try:
+                dest = set_skill_auto_update(enabled)
+            except (ValueError, OSError) as err:
+                sys.exit(f"\n❌ {err}")
+            status_label = "включено" if enabled else "выключено"
+            print(f"✅ Автообновление скилла {status_label}: {dest}")
+            return
+    sync_installed_skill()
     if args.command == "init":
         if args.is_global:
             try:
